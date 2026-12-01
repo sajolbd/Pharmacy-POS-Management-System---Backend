@@ -35,11 +35,17 @@ async function connectInternal(): Promise<void> {
 
   const isLocalUri =
     env.MONGODB_URI.includes('127.0.0.1') || env.MONGODB_URI.includes('localhost');
+  const timeoutMs = process.env.VERCEL
+    ? 7000
+    : isLocalUri && env.NODE_ENV === 'development'
+      ? 3000
+      : 15000;
 
   try {
     await mongoose.connect(env.MONGODB_URI, {
       maxPoolSize: 10,
-      serverSelectionTimeoutMS: isLocalUri && env.NODE_ENV === 'development' ? 3000 : 15000,
+      serverSelectionTimeoutMS: timeoutMs,
+      connectTimeoutMS: timeoutMs,
     });
     usingMemoryDb = false;
     supportsTransactionsCache = null;
