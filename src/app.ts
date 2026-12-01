@@ -3,6 +3,7 @@ import cors from 'cors';
 import express from 'express';
 import rateLimit from 'express-rate-limit';
 import helmet from 'helmet';
+import mongoose from 'mongoose';
 import morgan from 'morgan';
 import { env } from './config/env';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler';
@@ -22,7 +23,7 @@ export function createApp() {
   const app = express();
 
   app.set('trust proxy', 1);
-  app.use(helmet());
+  app.use(helmet({ contentSecurityPolicy: false }));
 
   const allowedOrigins = env.CORS_ORIGIN.split(',').map((o) => o.trim());
   app.use(
@@ -65,12 +66,28 @@ export function createApp() {
     app.use('/api/v1/', apiLimiter);
   }
 
-  // Health & Docs
+  // Root & Health & Docs
+  app.get('/', (_req, res) => {
+    res.json({
+      success: true,
+      service: 'PharmaCookies SaaS API',
+      status: 'ok',
+      database: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected',
+      endpoints: {
+        health: '/api/health',
+        docs: '/api/docs',
+        api: '/api/v1',
+      },
+      timestamp: new Date().toISOString(),
+    });
+  });
+
   app.get('/api/health', (_req, res) => {
     res.json({
       success: true,
       service: 'PharmaCookies SaaS API',
       status: 'ok',
+      database: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected',
       timestamp: new Date().toISOString(),
     });
   });

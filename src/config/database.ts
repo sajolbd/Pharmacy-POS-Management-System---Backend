@@ -4,14 +4,18 @@ import { env } from './env';
 let memoryServer: { stop: () => Promise<boolean>; getUri: () => string } | null = null;
 let supportsTransactionsCache: boolean | null = null;
 let usingMemoryDb = false;
+let connectPromise: Promise<void> | null = null;
 
 export function isUsingMemoryDb(): boolean {
   return usingMemoryDb;
 }
 
 async function startEmbeddedMongo(): Promise<string> {
-  const { MongoMemoryServer } = await import('mongodb-memory-server');
-  const mongod = await MongoMemoryServer.create();
+  const pkgName = 'mongodb-memory-server';
+  const mod = (await import(pkgName)) as {
+    MongoMemoryServer: { create: () => Promise<{ stop: () => Promise<boolean>; getUri: () => string }> };
+  };
+  const mongod = await mod.MongoMemoryServer.create();
   memoryServer = mongod;
   usingMemoryDb = true;
   const uri = mongod.getUri();
@@ -19,12 +23,12 @@ async function startEmbeddedMongo(): Promise<string> {
   return uri;
 }
 
-export async function connectDatabase(): Promise<void> {
+async function connectInternal(): Promise<void> {
   if (mongoose.connection.readyState === 1) return;
 
   if (env.USE_MEMORY_DB) {
     const uri = await startEmbeddedMongo();
-    await mongoose.connect(uri, { maxPoolSize: 20, serverSelectionTimeoutMS: 10000 });
+    await mongoose.connect(uri, { maxPoolSize: 10, serverSelectionTimeoutMS: 10000 });
     supportsTransactionsCache = null;
     return;
   }
@@ -34,7 +38,7 @@ export async function connectDatabase(): Promise<void> {
 
   try {
     await mongoose.connect(env.MONGODB_URI, {
-      maxPoolSize: 20,
+      maxPoolSize: 10,
       serverSelectionTimeoutMS: isLocalUri && env.NODE_ENV === 'development' ? 3000 : 15000,
     });
     usingMemoryDb = false;
@@ -43,17 +47,27 @@ export async function connectDatabase(): Promise<void> {
       `[DB] Connected to MongoDB (${mongoose.connection.host} / db: ${mongoose.connection.name})`
     );
   } catch (err) {
-    if (env.NODE_ENV === 'development') {
+    if (env.NODE_ENV === 'development' && !process.env.VERCEL) {
       console.warn(
-        '[DB] Could not reach configured MongoDB instance. Falling back automatically to embedded MongoDB with demo seed data...'
+        '[DB] Could not reach configured MongoDB instance. Falling back automatically to embedded MongoDB...'
       );
       const uri = await startEmbeddedMongo();
-      await mongoose.connect(uri, { maxPoolSize: 20, serverSelectionTimeoutMS: 10000 });
+      await mongoose.connect(uri, { maxPoolSize: 10, serverSelectionTimeoutMS: 10000 });
       supportsTransactionsCache = null;
       return;
     }
     throw err;
   }
+}
+
+export async function connectDatabase(): Promise<void> {
+  if (mongoose.connection.readyState === 1) return;
+  if (!connectPromise) {
+    connectPromise = connectInternal().finally(() => {
+      connectPromise = null;
+    });
+  }
+  return connectPromise;
 }
 
 export async function disconnectDatabase(): Promise<void> {

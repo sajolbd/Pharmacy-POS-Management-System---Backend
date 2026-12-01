@@ -30,6 +30,11 @@ describe('PharmaCookies Multi-Tenant SaaS Platform API', () => {
   });
 
   it('returns healthy status and OpenAPI documentation', async () => {
+    const root = await request(app).get('/');
+    expect(root.status).toBe(200);
+    expect(root.body.status).toBe('ok');
+    expect(root.body.database).toBe('connected');
+
     const health = await request(app).get('/api/health');
     expect(health.status).toBe(200);
     expect(health.body.status).toBe('ok');
