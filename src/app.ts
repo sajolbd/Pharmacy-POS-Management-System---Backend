@@ -25,14 +25,23 @@ export function createApp() {
   app.set('trust proxy', 1);
   app.use(helmet({ contentSecurityPolicy: false }));
 
-  const allowedOrigins = env.CORS_ORIGIN.split(',').map((o) => o.trim());
+  const allowedOrigins = env.CORS_ORIGIN.split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
   app.use(
     cors({
       origin: (origin, callback) => {
-        if (!origin || allowedOrigins.includes(origin) || allowedOrigins.includes('*')) {
+        if (!origin) return callback(null, true);
+        const normalized = origin.replace(/\/+$/, '');
+        if (
+          allowedOrigins.includes('*') ||
+          allowedOrigins.includes(normalized) ||
+          /^https:\/\/pharmacookies(-[a-z0-9-]+)?\.vercel\.app$/i.test(normalized) ||
+          /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(normalized)
+        ) {
           return callback(null, true);
         }
-        return callback(null, true);
+        return callback(new Error(`Origin ${origin} not allowed by CORS`));
       },
       credentials: true,
     })
@@ -73,6 +82,10 @@ export function createApp() {
       service: 'PharmaCookies SaaS API',
       status: 'ok',
       database: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected',
+      urls: {
+        frontend: 'https://pharmacookies.vercel.app',
+        backend: 'https://pharmacookies-backend.vercel.app',
+      },
       endpoints: {
         health: '/api/health',
         docs: '/api/docs',

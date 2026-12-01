@@ -2,6 +2,11 @@
 
 Production-ready Node.js, Express.js, TypeScript, and MongoDB/Mongoose REST API powering the multi-tenant **Pharmacy POS & Management SaaS Platform**.
 
+- **Production API:** https://pharmacookies-backend.vercel.app/
+- **API Health:** https://pharmacookies-backend.vercel.app/api/health
+- **OpenAPI Docs:** https://pharmacookies-backend.vercel.app/api/docs
+- **Frontend App:** https://pharmacookies.vercel.app/
+
 ## Features
 
 - **Strict Multi-Tenant Isolation**: Server-enforced `tenantId` scoping across middleware and queries with rotating JWT refresh tokens and custom RBAC permissions.

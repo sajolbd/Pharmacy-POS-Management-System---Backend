@@ -21,7 +21,9 @@ const envSchema = z.object({
     .default('pharmapulse-dev-refresh-secret-change-in-prod-32chars'),
   JWT_EXPIRES_IN: z.string().default('2h'),
   JWT_REFRESH_EXPIRES_IN: z.string().default('7d'),
-  CORS_ORIGIN: z.string().default('http://localhost:3000'),
+  CORS_ORIGIN: z
+    .string()
+    .default('https://pharmacookies.vercel.app,http://localhost:3000'),
   COOKIE_SECURE: z
     .string()
     .optional()

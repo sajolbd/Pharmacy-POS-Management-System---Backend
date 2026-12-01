@@ -10,7 +10,10 @@ export const openApiSpec = {
     description:
       'Production-ready Multi-Tenant SaaS Pharmacy POS & Management Platform REST API with strict JWT + tenantId isolation, FEFO inventory engine, SaaS billing (bKash/Nagad/SSLCommerz), and RBAC.',
   },
-  servers: [{ url: '/api/v1', description: 'API v1' }],
+  servers: [
+    { url: 'https://pharmacookies-backend.vercel.app/api/v1', description: 'Production API v1 (Vercel)' },
+    { url: '/api/v1', description: 'Current Host API v1' },
+  ],
   components: {
     securitySchemes: {
       bearerAuth: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' },
