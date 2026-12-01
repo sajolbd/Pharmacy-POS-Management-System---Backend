@@ -1,0 +1,550 @@
+import { MongoMemoryServer } from 'mongodb-memory-server';
+import mongoose from 'mongoose';
+import request from 'supertest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createApp } from '../src/app';
+import { seedPlatformData } from '../src/seeds/seedData';
+
+let mongod: MongoMemoryServer;
+let app: ReturnType<typeof createApp>;
+
+describe('PharmaCookies Multi-Tenant SaaS Platform API', () => {
+  let superAdminToken = '';
+  let greenLifeToken = '';
+  let greenLifeRefresh = '';
+  let greenLifeMainBranch = '';
+  let greenLifeUttaraBranch = '';
+  let lazzCareToken = '';
+  let lazzCareMedId = '';
+
+  beforeAll(async () => {
+    mongod = await MongoMemoryServer.create();
+    await mongoose.connect(mongod.getUri());
+    await seedPlatformData({ reset: true });
+    app = createApp();
+  });
+
+  afterAll(async () => {
+    await mongoose.disconnect();
+    if (mongod) await mongod.stop();
+  });
+
+  it('returns healthy status and OpenAPI documentation', async () => {
+    const health = await request(app).get('/api/health');
+    expect(health.status).toBe(200);
+    expect(health.body.status).toBe('ok');
+
+    const docs = await request(app).get('/api/docs/openapi.json');
+    expect(docs.status).toBe(200);
+    expect(docs.body.openapi).toBe('3.0.3');
+  });
+
+  it('authenticates Super Admin, rotates refresh tokens, and rejects invalid credentials', async () => {
+    const bad = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ email: 'superadmin@pharmacookies.com', password: 'WrongPassword' });
+    expect(bad.status).toBe(401);
+
+    const adminRes = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ email: 'superadmin@pharmacookies.com', password: 'Admin@123' });
+    expect(adminRes.status).toBe(200);
+    expect(adminRes.body.data.user.isSuperAdmin).toBe(true);
+    superAdminToken = adminRes.body.data.accessToken;
+
+    const ownerRes = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ email: 'owner@greenlife.com', password: 'Password@123' });
+    expect(ownerRes.status).toBe(200);
+    greenLifeToken = ownerRes.body.data.accessToken;
+    greenLifeRefresh = ownerRes.body.data.refreshToken;
+    greenLifeMainBranch = ownerRes.body.data.branches[0]._id;
+    greenLifeUttaraBranch = ownerRes.body.data.branches[1]._id;
+
+    // Refresh token rotation
+    const rotated = await request(app)
+      .post('/api/v1/auth/refresh')
+      .send({ refreshToken: greenLifeRefresh });
+    expect(rotated.status).toBe(200);
+    expect(rotated.body.data.accessToken).toBeTruthy();
+
+    // Old refresh token must be revoked and fail
+    const reused = await request(app)
+      .post('/api/v1/auth/refresh')
+      .send({ refreshToken: greenLifeRefresh });
+    expect(reused.status).toBe(401);
+
+    greenLifeToken = rotated.body.data.accessToken;
+  });
+
+  it('enforces strict multi-tenant data isolation and ignores client-supplied tenantId', async () => {
+    const t2Login = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ email: 'owner@lazzcare.com', password: 'Password@123' });
+    expect(t2Login.status).toBe(200);
+    lazzCareToken = t2Login.body.data.accessToken;
+    const t2TenantId = t2Login.body.data.user.tenantId;
+
+    const t2Meds = await request(app)
+      .get('/api/v1/medicines')
+      .set('Authorization', `Bearer ${lazzCareToken}`);
+    expect(t2Meds.status).toBe(200);
+    expect(t2Meds.body.data).toHaveLength(1);
+    expect(t2Meds.body.data[0].name).toBe('Lazz Exclusive Vitamin D3');
+    lazzCareMedId = t2Meds.body.data[0]._id;
+
+    // Tenant 1 tries to spoof Tenant 2's tenantId via query param -> MUST still only see Tenant 1 meds
+    const t1SpoofQuery = await request(app)
+      .get(`/api/v1/medicines?tenantId=${t2TenantId}`)
+      .set('Authorization', `Bearer ${greenLifeToken}`);
+    expect(t1SpoofQuery.status).toBe(200);
+    const names = t1SpoofQuery.body.data.map((m: { name: string }) => m.name);
+    expect(names).not.toContain('Lazz Exclusive Vitamin D3');
+
+    // Tenant 1 tries to fetch Tenant 2's medicine by direct ObjectId -> MUST return 404
+    const crossRead = await request(app)
+      .get(`/api/v1/medicines/${lazzCareMedId}`)
+      .set('Authorization', `Bearer ${greenLifeToken}`);
+    expect(crossRead.status).toBe(404);
+
+    // Tenant 1 tries to call Super Admin route -> MUST return 403
+    const forbiddenAdmin = await request(app)
+      .get('/api/v1/admin/overview')
+      .set('Authorization', `Bearer ${greenLifeToken}`);
+    expect(forbiddenAdmin.status).toBe(403);
+  });
+
+  it('provides Super Admin MRR/ARR analytics and approves pending pharmacies', async () => {
+    const overview = await request(app)
+      .get('/api/v1/admin/overview')
+      .set('Authorization', `Bearer ${superAdminToken}`);
+    expect(overview.status).toBe(200);
+    expect(overview.body.data.kpis.totalTenants).toBe(3);
+    expect(overview.body.data.kpis.mrr).toBeGreaterThan(0);
+    expect(overview.body.data.kpis.arr).toBeCloseTo(overview.body.data.kpis.mrr * 12, 1);
+
+    const tenants = await request(app)
+      .get('/api/v1/admin/tenants?status=PENDING_APPROVAL')
+      .set('Authorization', `Bearer ${superAdminToken}`);
+    expect(tenants.status).toBe(200);
+    expect(tenants.body.data.length).toBe(1);
+    const pendingId = tenants.body.data[0]._id;
+
+    const approved = await request(app)
+      .patch(`/api/v1/admin/tenants/${pendingId}/status`)
+      .set('Authorization', `Bearer ${superAdminToken}`)
+      .send({ status: 'ACTIVE' });
+    expect(approved.status).toBe(200);
+    expect(approved.body.data.status).toBe('ACTIVE');
+  });
+
+  it('registers a new Free pharmacy, enforces plan branch quota, and upgrades idempotently via bKash', async () => {
+    const reg = await request(app).post('/api/v1/auth/register').send({
+      pharmacyName: 'Nova Meds Pharmacy',
+      ownerName: 'Sajib Chowdhury',
+      email: 'owner@novameds.com',
+      password: 'Password@123',
+      phone: '01722-998877',
+      planCode: 'FREE',
+    });
+    expect(reg.status).toBe(201);
+    const novaToken = reg.body.data.accessToken;
+
+    // Free plan only allows 1 branch -> creating 2nd branch must fail with 402
+    const blockedBranch = await request(app)
+      .post('/api/v1/tenant/branches')
+      .set('Authorization', `Bearer ${novaToken}`)
+      .send({ name: 'Second Branch', code: 'BR-02' });
+    expect(blockedBranch.status).toBe(402);
+
+    // Upgrade via bKash with promo code & idempotencyKey
+    const idemp = 'BKASH-UPGRADE-NOVA-001';
+    const firstPay = await request(app)
+      .post('/api/v1/tenant/subscription/checkout')
+      .set('Authorization', `Bearer ${novaToken}`)
+      .send({
+        planCode: 'PROFESSIONAL',
+        billingCycle: 'MONTHLY',
+        gateway: 'BKASH',
+        payerAccount: '01722-998877',
+        promoCode: 'LAUNCH20',
+        idempotencyKey: idemp,
+      });
+    expect(firstPay.status).toBe(201);
+    expect(firstPay.body.data.payment.discountAmount).toBeGreaterThan(0);
+
+    // Replay same payment key -> must deduplicate (no double charge!)
+    const replayPay = await request(app)
+      .post('/api/v1/tenant/subscription/checkout')
+      .set('Authorization', `Bearer ${novaToken}`)
+      .send({
+        planCode: 'PROFESSIONAL',
+        billingCycle: 'MONTHLY',
+        gateway: 'BKASH',
+        idempotencyKey: idemp,
+      });
+    expect(replayPay.status).toBe(200);
+    expect(replayPay.body.data.deduplicated).toBe(true);
+
+    // Now creating 2nd branch succeeds!
+    const secondBranch = await request(app)
+      .post('/api/v1/tenant/branches')
+      .set('Authorization', `Bearer ${novaToken}`)
+      .send({ name: 'Mirpur Branch', code: 'BR-02', address: 'Mirpur 10' });
+    expect(secondBranch.status).toBe(201);
+  });
+
+  it('executes strict FEFO batch deduction, skips expired batches, prevents duplicate invoices, and processes sale return', async () => {
+    // 1. Create a fresh medicine for deterministic FEFO verification
+    const medRes = await request(app)
+      .post('/api/v1/medicines')
+      .set('Authorization', `Bearer ${greenLifeToken}`)
+      .send({
+        name: 'FEFO Test Amoxicillin',
+        genericName: 'Amoxicillin',
+        brand: 'Moxacil',
+        manufacturer: 'Square Pharma',
+        category: 'Antibiotic',
+        dosageForm: 'Capsule',
+        strength: '500mg',
+        barcode: '894119999001',
+        purchasePrice: 5,
+        sellingPrice: 8,
+        reorderLevel: 10,
+      });
+    expect(medRes.status).toBe(201);
+    const medId = medRes.body.data._id;
+
+    const addBatch = (batchNumber: string, daysOffset: number, qty: number, purchasePrice: number) =>
+      request(app)
+        .post('/api/v1/inventory/batches')
+        .set('Authorization', `Bearer ${greenLifeToken}`)
+        .send({
+          branchId: greenLifeMainBranch,
+          medicineId: medId,
+          batchNumber,
+          expiryDate: new Date(Date.now() + daysOffset * 86400000).toISOString(),
+          purchasePrice,
+          sellingPrice: 8,
+          quantity: qty,
+        });
+
+    // Batch A: EXPIRED (-10 days), qty 50 -> MUST BE SKIPPED!
+    expect((await addBatch('B-EXPIRED', -10, 50, 3)).status).toBe(201);
+    // Batch B: Earliest valid (+20 days), qty 5, cost 4
+    const bEarly = await addBatch('B-EARLY', 20, 5, 4);
+    expect(bEarly.status).toBe(201);
+    // Batch C: Later valid (+200 days), qty 10, cost 6
+    const bLate = await addBatch('B-LATE', 200, 10, 6);
+    expect(bLate.status).toBe(201);
+
+    // Sell 8 units with split payment (Cash + bKash) & idempotency key
+    const saleKey = 'POS-IDEMP-FEFO-001';
+    const saleRes = await request(app)
+      .post('/api/v1/sales')
+      .set('Authorization', `Bearer ${greenLifeToken}`)
+      .send({
+        branchId: greenLifeMainBranch,
+        idempotencyKey: saleKey,
+        items: [{ medicineId: medId, quantity: 8 }],
+        vatRate: 0,
+        payments: [
+          { method: 'CASH', amount: 40 },
+          { method: 'BKASH', amount: 24, reference: 'BKX-8821' },
+        ],
+      });
+    expect(saleRes.status).toBe(201);
+    const sale = saleRes.body.data;
+    const allocs = sale.items[0].batchAllocations;
+
+    // Must allocate 5 from B-EARLY (cost 5*4=20) and 3 from B-LATE (cost 3*6=18) -> totalCost = 38, skipping B-EXPIRED!
+    expect(allocs).toHaveLength(2);
+    expect(allocs[0].batchNumber).toBe('B-EARLY');
+    expect(allocs[0].quantity).toBe(5);
+    expect(allocs[1].batchNumber).toBe('B-LATE');
+    expect(allocs[1].quantity).toBe(3);
+    expect(sale.totalCost).toBe(38);
+    expect(sale.grossProfit).toBe(26); // 64 revenue - 38 cost
+
+    // Replay same POS request -> deduplicated without deducting more stock
+    const replay = await request(app)
+      .post('/api/v1/sales')
+      .set('Authorization', `Bearer ${greenLifeToken}`)
+      .send({
+        branchId: greenLifeMainBranch,
+        idempotencyKey: saleKey,
+        items: [{ medicineId: medId, quantity: 8 }],
+        vatRate: 0,
+        payments: [{ method: 'CASH', amount: 64 }],
+      });
+    expect(replay.status).toBe(200);
+    expect(replay.body.data._id).toBe(sale._id);
+
+    // Remaining valid stock should be 7 (only from B-LATE). Trying to buy 10 must fail (cannot touch B-EXPIRED!)
+    const oversell = await request(app)
+      .post('/api/v1/sales')
+      .set('Authorization', `Bearer ${greenLifeToken}`)
+      .send({
+        branchId: greenLifeMainBranch,
+        items: [{ medicineId: medId, quantity: 10 }],
+        vatRate: 0,
+        payments: [{ method: 'CASH', amount: 80 }],
+      });
+    expect(oversell.status).toBe(400);
+    expect(oversell.body.code).toBe('INSUFFICIENT_STOCK');
+
+    // Return 2 units and verify restock
+    const ret = await request(app)
+      .post(`/api/v1/sales/${sale._id}/return`)
+      .set('Authorization', `Bearer ${greenLifeToken}`)
+      .send({
+        reason: 'Customer changed dosage',
+        refundMethod: 'CASH',
+        restock: true,
+        items: [{ medicineId: medId, quantity: 2 }],
+      });
+    expect(ret.status).toBe(201);
+    expect(ret.body.data.refundAmount).toBe(16);
+
+    // Inter-branch stock transfer from Main to Uttara (move 4 units of B-LATE)
+    const transfer = await request(app)
+      .post('/api/v1/inventory/transfers')
+      .set('Authorization', `Bearer ${greenLifeToken}`)
+      .send({
+        fromBranchId: greenLifeMainBranch,
+        toBranchId: greenLifeUttaraBranch,
+        notes: 'Balancing branch stock',
+        items: [{ sourceBatchId: bLate.body.data._id, quantity: 4 }],
+      });
+    expect(transfer.status).toBe(201);
+    expect(transfer.body.data.status).toBe('COMPLETED');
+  });
+
+  it('closes cash register shift with variance calculation and returns P&L + branch reports', async () => {
+    const closeRes = await request(app)
+      .post('/api/v1/finance/register/close')
+      .set('Authorization', `Bearer ${greenLifeToken}`)
+      .send({
+        branchId: greenLifeMainBranch,
+        actualClosingBalance: 7100,
+        closingNotes: 'End of day verified',
+      });
+    expect(closeRes.status).toBe(200);
+    expect(closeRes.body.data.status).toBe('CLOSED');
+    expect(typeof closeRes.body.data.variance).toBe('number');
+
+    const pnl = await request(app)
+      .get('/api/v1/reports/profit-loss')
+      .set('Authorization', `Bearer ${greenLifeToken}`);
+    expect(pnl.status).toBe(200);
+    expect(pnl.body.data.revenueExclVat).toBeGreaterThan(0);
+
+    const branchReport = await request(app)
+      .get('/api/v1/reports/branches')
+      .set('Authorization', `Bearer ${greenLifeToken}`);
+    expect(branchReport.status).toBe(200);
+    expect(branchReport.body.data.length).toBe(2);
+  });
+
+  it('enforces company-bound medicine filtering, rejects cross-company GRN/PO, and calculates bonus + trade discount accurately', async () => {
+    const supRes = await request(app)
+      .get('/api/v1/purchases/suppliers?limit=50')
+      .set('Authorization', `Bearer ${greenLifeToken}`);
+    expect(supRes.status).toBe(200);
+    const suppliers = supRes.body.data as Array<{ _id: string; name: string; medicineCount: number }>;
+    const square = suppliers.find((s) => s.name.toLowerCase().includes('square'));
+    const beximco = suppliers.find((s) => s.name.toLowerCase().includes('beximco'));
+    expect(square).toBeDefined();
+    expect(beximco).toBeDefined();
+    expect(square!.medicineCount).toBeGreaterThan(0);
+    expect(beximco!.medicineCount).toBeGreaterThan(0);
+
+    // Filter medicines strictly under Square Pharmaceuticals
+    const squareMedsRes = await request(app)
+      .get(`/api/v1/medicines?supplierId=${square!._id}&limit=100`)
+      .set('Authorization', `Bearer ${greenLifeToken}`);
+    expect(squareMedsRes.status).toBe(200);
+    const squareMeds = squareMedsRes.body.data as Array<{ _id: string; name: string; manufacturer: string }>;
+    expect(squareMeds.length).toBeGreaterThan(0);
+    expect(squareMeds.every((m) => m.manufacturer.toLowerCase().includes('square'))).toBe(true);
+
+    // Fetch a Beximco medicine (e.g., Napa Extend)
+    const beximcoMedsRes = await request(app)
+      .get(`/api/v1/medicines?supplierId=${beximco!._id}&limit=100`)
+      .set('Authorization', `Bearer ${greenLifeToken}`);
+    expect(beximcoMedsRes.status).toBe(200);
+    const beximcoMed = beximcoMedsRes.body.data[0];
+    expect(beximcoMed).toBeDefined();
+    expect(squareMeds.some((m) => m._id === beximcoMed._id)).toBe(false);
+
+    // Trying to receive Beximco medicine under Square invoice MUST be rejected (400)
+    const crossInv = await request(app)
+      .post('/api/v1/purchases/invoices')
+      .set('Authorization', `Bearer ${greenLifeToken}`)
+      .send({
+        branchId: greenLifeMainBranch,
+        supplierId: square!._id,
+        items: [
+          {
+            medicineId: beximcoMed._id,
+            batchNumber: 'CROSS-01',
+            expiryDate: '2028-06-30',
+            quantity: 10,
+            purchasePrice: 1.5,
+            sellingPrice: 2.0,
+          },
+        ],
+      });
+    expect(crossInv.status).toBe(400);
+
+    // Trying to create a PO for Beximco medicine under Square MUST also be rejected (400)
+    const crossPo = await request(app)
+      .post('/api/v1/purchases/orders')
+      .set('Authorization', `Bearer ${greenLifeToken}`)
+      .send({
+        branchId: greenLifeMainBranch,
+        supplierId: square!._id,
+        items: [{ medicineId: beximcoMed._id, orderedQuantity: 20, expectedUnitCost: 1.5 }],
+      });
+    expect(crossPo.status).toBe(400);
+
+    // Valid company-bound GRN with 100 paid + 25 bonus, TP ৳10, 10% trade disc -> lineSub ৳900, 125 stock units, effective cost ৳7.20
+    const sqMed = squareMeds[0];
+    const validGrn = await request(app)
+      .post('/api/v1/purchases/invoices')
+      .set('Authorization', `Bearer ${greenLifeToken}`)
+      .send({
+        branchId: greenLifeMainBranch,
+        supplierId: square!._id,
+        supplierInvoiceRef: 'SQ-INV-9901',
+        paidAmount: 400,
+        paymentMethod: 'BANK',
+        items: [
+          {
+            medicineId: sqMed._id,
+            batchNumber: 'SQ-BONUS-01',
+            expiryDate: '2028-12-31',
+            quantity: 100,
+            bonusQuantity: 25,
+            purchasePrice: 10,
+            discountPercent: 10,
+            sellingPrice: 14,
+          },
+        ],
+      });
+    expect(validGrn.status).toBe(201);
+    expect(validGrn.body.data.totalAmount).toBe(900);
+    expect(validGrn.body.data.paidAmount).toBe(400);
+    expect(validGrn.body.data.dueAmount).toBe(500);
+    expect(validGrn.body.data.paymentStatus).toBe('PARTIAL');
+    expect(validGrn.body.data.items[0].bonusQuantity).toBe(25);
+    expect(validGrn.body.data.items[0].discountPercent).toBe(10);
+
+    // Verify batch received 125 units (100 + 25 bonus) at effective cost ৳7.20
+    const medDetail = await request(app)
+      .get(`/api/v1/medicines/${sqMed._id}`)
+      .set('Authorization', `Bearer ${greenLifeToken}`);
+    expect(medDetail.status).toBe(200);
+    const createdBatch = medDetail.body.data.batches.find(
+      (b: { batchNumber: string }) => b.batchNumber === 'SQ-BONUS-01'
+    );
+    expect(createdBatch).toBeDefined();
+    expect(createdBatch.quantityReceived).toBe(125);
+    expect(createdBatch.quantityRemaining).toBe(125);
+    expect(createdBatch.purchasePrice).toBe(7.2);
+
+    // Distributor cross-company mode explicitly allows receiving any brand
+    const wholesalerGrn = await request(app)
+      .post('/api/v1/purchases/invoices')
+      .set('Authorization', `Bearer ${greenLifeToken}`)
+      .send({
+        branchId: greenLifeMainBranch,
+        supplierId: square!._id,
+        allowCrossCompany: true,
+        paidAmount: 15,
+        items: [
+          {
+            medicineId: beximcoMed._id,
+            batchNumber: 'WHOL-01',
+            expiryDate: '2028-06-30',
+            quantity: 10,
+            purchasePrice: 1.5,
+            sellingPrice: 2.0,
+          },
+        ],
+      });
+    expect(wholesalerGrn.status).toBe(201);
+    expect(wholesalerGrn.body.data.paymentStatus).toBe('PAID');
+
+    // Expired batch receiving MUST be rejected by default
+    const expiredGrn = await request(app)
+      .post('/api/v1/purchases/invoices')
+      .set('Authorization', `Bearer ${greenLifeToken}`)
+      .send({
+        branchId: greenLifeMainBranch,
+        supplierId: square!._id,
+        items: [
+          {
+            medicineId: sqMed._id,
+            batchNumber: 'SQ-OLD-01',
+            expiryDate: '2020-01-31',
+            quantity: 10,
+            purchasePrice: 5,
+            sellingPrice: 8,
+          },
+        ],
+      });
+    expect(expiredGrn.status).toBe(400);
+
+    // Real-POS Pack conversion metadata + roundOff + dueDate + last-rates lookup + company ledger
+    const packGrn = await request(app)
+      .post('/api/v1/purchases/invoices')
+      .set('Authorization', `Bearer ${greenLifeToken}`)
+      .send({
+        branchId: greenLifeMainBranch,
+        supplierId: square!._id,
+        supplierInvoiceRef: 'SQ-CHALLAN-77',
+        receivedDate: '2026-12-01',
+        dueDate: '2026-12-31',
+        purchaseType: 'CREDIT',
+        roundOff: -0.4,
+        paidAmount: 0,
+        items: [
+          {
+            medicineId: sqMed._id,
+            batchNumber: 'SQ-PACK-01',
+            expiryDate: '2029-03-31',
+            unitMode: 'PACK',
+            packSize: 10,
+            packQuantity: 5,
+            packBonus: 1,
+            quantity: 50,
+            bonusQuantity: 10,
+            purchasePrice: 4.81,
+            discountPercent: 0,
+            sellingPrice: 6.0,
+            rackLocation: 'R-09',
+          },
+        ],
+      });
+    expect(packGrn.status).toBe(201);
+    expect(packGrn.body.data.totalAmount).toBe(240.1); // 50 * 4.81 = 240.50 - 0.40 roundOff
+    expect(packGrn.body.data.items[0].unitMode).toBe('PACK');
+    expect(packGrn.body.data.items[0].packQuantity).toBe(5);
+
+    const lastRates = await request(app)
+      .get(`/api/v1/purchases/last-rates?supplierId=${square!._id}`)
+      .set('Authorization', `Bearer ${greenLifeToken}`);
+    expect(lastRates.status).toBe(200);
+    expect(lastRates.body.data[sqMed._id].purchasePrice).toBe(4.81);
+    expect(lastRates.body.data[sqMed._id].batchNumber).toBe('SQ-PACK-01');
+
+    const ledger = await request(app)
+      .get(`/api/v1/purchases/suppliers/${square!._id}`)
+      .set('Authorization', `Bearer ${greenLifeToken}`);
+    expect(ledger.status).toBe(200);
+    expect(Array.isArray(ledger.body.data.invoices)).toBe(true);
+    expect(Array.isArray(ledger.body.data.payments)).toBe(true);
+    expect(Array.isArray(ledger.body.data.returns)).toBe(true);
+  });
+});

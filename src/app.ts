@@ -1,0 +1,96 @@
+import cookieParser from 'cookie-parser';
+import cors from 'cors';
+import express from 'express';
+import rateLimit from 'express-rate-limit';
+import helmet from 'helmet';
+import morgan from 'morgan';
+import { env } from './config/env';
+import { errorHandler, notFoundHandler } from './middleware/errorHandler';
+import authRoutes from './routes/authRoutes';
+import customerRoutes from './routes/customerRoutes';
+import docsRoutes from './routes/docsRoutes';
+import financeRoutes from './routes/financeRoutes';
+import inventoryRoutes from './routes/inventoryRoutes';
+import medicineRoutes from './routes/medicineRoutes';
+import purchaseRoutes from './routes/purchaseRoutes';
+import reportsRoutes from './routes/reportsRoutes';
+import salesRoutes from './routes/salesRoutes';
+import superAdminRoutes from './routes/superAdminRoutes';
+import tenantRoutes from './routes/tenantRoutes';
+
+export function createApp() {
+  const app = express();
+
+  app.set('trust proxy', 1);
+  app.use(helmet());
+
+  const allowedOrigins = env.CORS_ORIGIN.split(',').map((o) => o.trim());
+  app.use(
+    cors({
+      origin: (origin, callback) => {
+        if (!origin || allowedOrigins.includes(origin) || allowedOrigins.includes('*')) {
+          return callback(null, true);
+        }
+        return callback(null, true);
+      },
+      credentials: true,
+    })
+  );
+
+  app.use(express.json({ limit: '5mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '5mb' }));
+  app.use(cookieParser());
+
+  if (env.NODE_ENV !== 'test') {
+    app.use(morgan('dev'));
+  }
+
+  // Rate limiting (relaxed in test environment so integration suites run unimpeded)
+  if (env.NODE_ENV !== 'test') {
+    const apiLimiter = rateLimit({
+      windowMs: 15 * 60 * 1000,
+      max: 1000,
+      standardHeaders: true,
+      legacyHeaders: false,
+      message: { success: false, code: 'RATE_LIMITED', error: 'Too many requests, try again shortly.' },
+    });
+    const authLimiter = rateLimit({
+      windowMs: 15 * 60 * 1000,
+      max: 60,
+      standardHeaders: true,
+      legacyHeaders: false,
+      message: { success: false, code: 'RATE_LIMITED', error: 'Too many login attempts.' },
+    });
+    app.use('/api/v1/auth/login', authLimiter);
+    app.use('/api/v1/', apiLimiter);
+  }
+
+  // Health & Docs
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      success: true,
+      service: 'PharmaCookies SaaS API',
+      status: 'ok',
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  app.use('/api/docs', docsRoutes);
+
+  // Versioned API routes
+  app.use('/api/v1/auth', authRoutes);
+  app.use('/api/v1/admin', superAdminRoutes);
+  app.use('/api/v1/tenant', tenantRoutes);
+  app.use('/api/v1/medicines', medicineRoutes);
+  app.use('/api/v1/inventory', inventoryRoutes);
+  app.use('/api/v1/purchases', purchaseRoutes);
+  app.use('/api/v1/sales', salesRoutes);
+  app.use('/api/v1/customers', customerRoutes);
+  app.use('/api/v1/finance', financeRoutes);
+  app.use('/api/v1/reports', reportsRoutes);
+
+  app.use(notFoundHandler);
+  app.use(errorHandler);
+
+  return app;
+}

@@ -1,0 +1,153 @@
+export const PERMISSIONS = {
+  // Dashboard
+  DASHBOARD_VIEW: 'dashboard.view',
+
+  // POS & Sales
+  POS_ACCESS: 'pos.access',
+  SALES_VIEW: 'sales.view',
+  SALES_CREATE: 'sales.create',
+  SALES_RETURN: 'sales.return',
+  SALES_DISCOUNT: 'sales.discount',
+
+  // Medicines & Inventory
+  MEDICINES_VIEW: 'medicines.view',
+  MEDICINES_MANAGE: 'medicines.manage',
+  INVENTORY_VIEW: 'inventory.view',
+  INVENTORY_ADJUST: 'inventory.adjust',
+  INVENTORY_TRANSFER: 'inventory.transfer',
+
+  // Purchases & Suppliers
+  PURCHASES_VIEW: 'purchases.view',
+  PURCHASES_MANAGE: 'purchases.manage',
+  PURCHASES_RECEIVE: 'purchases.receive',
+  PURCHASES_RETURN: 'purchases.return',
+  SUPPLIERS_VIEW: 'suppliers.view',
+  SUPPLIERS_MANAGE: 'suppliers.manage',
+  SUPPLIERS_PAY: 'suppliers.pay',
+
+  // Customers & Prescriptions
+  CUSTOMERS_VIEW: 'customers.view',
+  CUSTOMERS_MANAGE: 'customers.manage',
+  CUSTOMERS_COLLECT_DUE: 'customers.collect_due',
+  PRESCRIPTIONS_VIEW: 'prescriptions.view',
+  PRESCRIPTIONS_MANAGE: 'prescriptions.manage',
+
+  // Finance & Cash Register
+  EXPENSES_VIEW: 'expenses.view',
+  EXPENSES_MANAGE: 'expenses.manage',
+  CASH_REGISTER_USE: 'cash_register.use',
+  FINANCE_VIEW: 'finance.view',
+
+  // Reports
+  REPORTS_VIEW: 'reports.view',
+  REPORTS_EXPORT: 'reports.export',
+
+  // Tenant Administration
+  USERS_VIEW: 'users.view',
+  USERS_MANAGE: 'users.manage',
+  ROLES_MANAGE: 'roles.manage',
+  BRANCHES_MANAGE: 'branches.manage',
+  SETTINGS_MANAGE: 'settings.manage',
+  SUBSCRIPTION_MANAGE: 'subscription.manage',
+  AUDIT_LOGS_VIEW: 'audit_logs.view',
+} as const;
+
+export type Permission = (typeof PERMISSIONS)[keyof typeof PERMISSIONS];
+
+export const ALL_TENANT_PERMISSIONS: Permission[] = Object.values(PERMISSIONS);
+
+export const SYSTEM_ROLE_KEYS = {
+  SUPER_ADMIN: 'SUPER_ADMIN',
+  PHARMACY_OWNER: 'PHARMACY_OWNER',
+  BRANCH_MANAGER: 'BRANCH_MANAGER',
+  PHARMACIST: 'PHARMACIST',
+  CASHIER: 'CASHIER',
+} as const;
+
+export type SystemRoleKey = (typeof SYSTEM_ROLE_KEYS)[keyof typeof SYSTEM_ROLE_KEYS];
+
+export const DEFAULT_ROLE_PERMISSIONS: Record<Exclude<SystemRoleKey, 'SUPER_ADMIN'>, Permission[]> = {
+  PHARMACY_OWNER: ALL_TENANT_PERMISSIONS,
+  BRANCH_MANAGER: [
+    PERMISSIONS.DASHBOARD_VIEW,
+    PERMISSIONS.POS_ACCESS,
+    PERMISSIONS.SALES_VIEW,
+    PERMISSIONS.SALES_CREATE,
+    PERMISSIONS.SALES_RETURN,
+    PERMISSIONS.SALES_DISCOUNT,
+    PERMISSIONS.MEDICINES_VIEW,
+    PERMISSIONS.MEDICINES_MANAGE,
+    PERMISSIONS.INVENTORY_VIEW,
+    PERMISSIONS.INVENTORY_ADJUST,
+    PERMISSIONS.INVENTORY_TRANSFER,
+    PERMISSIONS.PURCHASES_VIEW,
+    PERMISSIONS.PURCHASES_MANAGE,
+    PERMISSIONS.PURCHASES_RECEIVE,
+    PERMISSIONS.PURCHASES_RETURN,
+    PERMISSIONS.SUPPLIERS_VIEW,
+    PERMISSIONS.SUPPLIERS_MANAGE,
+    PERMISSIONS.SUPPLIERS_PAY,
+    PERMISSIONS.CUSTOMERS_VIEW,
+    PERMISSIONS.CUSTOMERS_MANAGE,
+    PERMISSIONS.CUSTOMERS_COLLECT_DUE,
+    PERMISSIONS.PRESCRIPTIONS_VIEW,
+    PERMISSIONS.PRESCRIPTIONS_MANAGE,
+    PERMISSIONS.EXPENSES_VIEW,
+    PERMISSIONS.EXPENSES_MANAGE,
+    PERMISSIONS.CASH_REGISTER_USE,
+    PERMISSIONS.FINANCE_VIEW,
+    PERMISSIONS.REPORTS_VIEW,
+    PERMISSIONS.REPORTS_EXPORT,
+    PERMISSIONS.USERS_VIEW,
+    PERMISSIONS.AUDIT_LOGS_VIEW,
+  ],
+  PHARMACIST: [
+    PERMISSIONS.DASHBOARD_VIEW,
+    PERMISSIONS.POS_ACCESS,
+    PERMISSIONS.SALES_VIEW,
+    PERMISSIONS.SALES_CREATE,
+    PERMISSIONS.SALES_RETURN,
+    PERMISSIONS.MEDICINES_VIEW,
+    PERMISSIONS.MEDICINES_MANAGE,
+    PERMISSIONS.INVENTORY_VIEW,
+    PERMISSIONS.INVENTORY_ADJUST,
+    PERMISSIONS.PURCHASES_VIEW,
+    PERMISSIONS.PURCHASES_RECEIVE,
+    PERMISSIONS.CUSTOMERS_VIEW,
+    PERMISSIONS.CUSTOMERS_MANAGE,
+    PERMISSIONS.PRESCRIPTIONS_VIEW,
+    PERMISSIONS.PRESCRIPTIONS_MANAGE,
+    PERMISSIONS.CASH_REGISTER_USE,
+    PERMISSIONS.REPORTS_VIEW,
+  ],
+  CASHIER: [
+    PERMISSIONS.DASHBOARD_VIEW,
+    PERMISSIONS.POS_ACCESS,
+    PERMISSIONS.SALES_VIEW,
+    PERMISSIONS.SALES_CREATE,
+    PERMISSIONS.MEDICINES_VIEW,
+    PERMISSIONS.INVENTORY_VIEW,
+    PERMISSIONS.CUSTOMERS_VIEW,
+    PERMISSIONS.CUSTOMERS_MANAGE,
+    PERMISSIONS.CUSTOMERS_COLLECT_DUE,
+    PERMISSIONS.PRESCRIPTIONS_VIEW,
+    PERMISSIONS.CASH_REGISTER_USE,
+  ],
+};
+
+export const PLAN_FEATURES = [
+  'pos',
+  'multiBranch',
+  'prescriptions',
+  'loyalty',
+  'purchases',
+  'accounting',
+  'cashRegister',
+  'advancedReports',
+  'customRoles',
+  'exportPdfExcel',
+  'smsNotifications',
+  'apiAccess',
+] as const;
+
+export type PlanFeature = (typeof PLAN_FEATURES)[number];
