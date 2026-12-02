@@ -1,10 +1,11 @@
 import bcrypt from 'bcryptjs';
+import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
 import { env } from '../config/env';
 import { requireAuth } from '../middleware/auth';
 import { validateBody } from '../middleware/validate';
-import { User } from '../models/Identity';
+import { RefreshToken, User } from '../models/Identity';
 import { PlatformSetting } from '../models/Platform';
 import { SubscriptionPlan } from '../models/SubscriptionPlan';
 import {
@@ -14,6 +15,7 @@ import {
   revokeRefreshToken,
   rotateRefreshToken,
 } from '../services/authService';
+import { sendPasswordResetEmail } from '../services/emailService';
 import { ensureDefaultPlans } from '../services/subscriptionService';
 import { ApiError } from '../utils/ApiError';
 import { asyncHandler, sendSuccess } from '../utils/http';
@@ -54,6 +56,20 @@ const changePasswordSchema = z.object({
   currentPassword: z.string().min(1),
   newPassword: z.string().min(6).max(100),
 });
+
+const forgotPasswordSchema = z.object({
+  email: z.string().email(),
+});
+
+const resetPasswordSchema = z.object({
+  email: z.string().email(),
+  code: z.string().trim().length(6),
+  newPassword: z.string().min(6).max(100),
+});
+
+function hashResetCode(code: string): string {
+  return crypto.createHash('sha256').update(code.trim()).digest('hex');
+}
 
 function setAuthCookies(res: import('express').Response, refreshToken: string) {
   res.cookie('refreshToken', refreshToken, {
@@ -168,7 +184,91 @@ router.post(
 
     user.passwordHash = await bcrypt.hash(req.body.newPassword, 10);
     await user.save();
+    await RefreshToken.updateMany(
+      { userId: user._id, revokedAt: { $exists: false } },
+      { $set: { revokedAt: new Date() } }
+    );
     sendSuccess(res, { updated: true }, 200, undefined, 'Password updated successfully');
+  })
+);
+
+router.post(
+  '/forgot-password',
+  validateBody(forgotPasswordSchema),
+  asyncHandler(async (req, res) => {
+    const normalizedEmail = req.body.email.trim().toLowerCase();
+    const user = await User.findOne({ email: normalizedEmail, isActive: true });
+
+    if (user) {
+      const code = String(crypto.randomInt(100000, 1000000));
+      user.resetPasswordCodeHash = hashResetCode(code);
+      user.resetPasswordExpiresAt = new Date(Date.now() + 15 * 60 * 1000);
+      await user.save();
+
+      await sendPasswordResetEmail({
+        tenantId: user.tenantId,
+        userName: user.name,
+        to: user.email,
+        code,
+      }).catch(() => {});
+    }
+
+    // Always return generic success message to prevent email enumeration attacks
+    sendSuccess(
+      res,
+      { requested: true },
+      200,
+      undefined,
+      'If an account exists for that email, a 6-digit password reset code has been sent.'
+    );
+  })
+);
+
+router.post(
+  '/reset-password',
+  validateBody(resetPasswordSchema),
+  asyncHandler(async (req, res) => {
+    const normalizedEmail = req.body.email.trim().toLowerCase();
+    const user = await User.findOne({ email: normalizedEmail, isActive: true }).select(
+      '+passwordHash +resetPasswordCodeHash +resetPasswordExpiresAt'
+    );
+
+    if (
+      !user ||
+      !user.resetPasswordCodeHash ||
+      !user.resetPasswordExpiresAt ||
+      user.resetPasswordExpiresAt < new Date()
+    ) {
+      throw ApiError.badRequest('Invalid or expired password reset code');
+    }
+
+    const expectedBuf = Buffer.from(user.resetPasswordCodeHash, 'hex');
+    const actualBuf = Buffer.from(hashResetCode(req.body.code), 'hex');
+    if (
+      expectedBuf.length !== actualBuf.length ||
+      !crypto.timingSafeEqual(expectedBuf, actualBuf)
+    ) {
+      throw ApiError.badRequest('Invalid or expired password reset code');
+    }
+
+    user.passwordHash = await bcrypt.hash(req.body.newPassword, 10);
+    user.resetPasswordCodeHash = undefined;
+    user.resetPasswordExpiresAt = undefined;
+    await user.save();
+
+    // Revoke all existing sessions on password reset
+    await RefreshToken.updateMany(
+      { userId: user._id, revokedAt: { $exists: false } },
+      { $set: { revokedAt: new Date() } }
+    );
+
+    sendSuccess(
+      res,
+      { reset: true },
+      200,
+      undefined,
+      'Password has been reset successfully. Please sign in with your new password.'
+    );
   })
 );
 

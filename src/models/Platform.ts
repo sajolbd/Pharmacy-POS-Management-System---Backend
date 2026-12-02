@@ -219,7 +219,9 @@ export interface IEmailLog extends Document {
     | 'PAYMENT_APPROVED'
     | 'PAYMENT_REJECTED'
     | 'RENEWAL_REMINDER_7D'
-    | 'SUBSCRIPTION_PAST_DUE';
+    | 'SUBSCRIPTION_PAST_DUE'
+    | 'PASSWORD_RESET'
+    | 'TEST_EMAIL';
   amount?: number;
   currency: string;
   daysBeforeDue?: number;
@@ -245,6 +247,8 @@ const emailLogSchema = new Schema<IEmailLog>(
         'PAYMENT_REJECTED',
         'RENEWAL_REMINDER_7D',
         'SUBSCRIPTION_PAST_DUE',
+        'PASSWORD_RESET',
+        'TEST_EMAIL',
       ],
       index: true,
     },

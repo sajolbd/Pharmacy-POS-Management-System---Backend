@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import mongoose, { Types } from 'mongoose';
 import { z } from 'zod';
+import { env } from '../config/env';
 import { requireAuth, requireSuperAdmin } from '../middleware/auth';
 import { validateBody } from '../middleware/validate';
 import { Branch, User } from '../models/Identity';
@@ -12,6 +13,7 @@ import { PlanCode, SubscriptionPlan } from '../models/SubscriptionPlan';
 import { Tenant } from '../models/Tenant';
 import { recordAuditLog } from '../services/auditService';
 import { getUpcomingRenewalQueue } from '../services/billingReminderService';
+import { isSmtpConfigured, sendTestSystemEmail } from '../services/emailService';
 import {
   changeTenantSubscription,
   ensureDefaultPlans,
@@ -417,8 +419,11 @@ const planUpdateSchema = z.object({
     })
     .optional(),
   features: z.record(z.boolean()).optional(),
+  currency: z.string().min(2).max(10).optional(),
   isPopular: z.boolean().optional(),
+  isEnterpriseStyle: z.boolean().optional(),
   isActive: z.boolean().optional(),
+  sortOrder: z.number().int().min(0).optional(),
 });
 
 router.patch(
@@ -475,6 +480,28 @@ router.post(
       expiresAt: req.body.expiresAt ? new Date(req.body.expiresAt) : undefined,
     });
     sendSuccess(res, promo, 201, undefined, 'Promotional code created');
+  })
+);
+
+router.patch(
+  '/promos/:id',
+  asyncHandler(async (req, res) => {
+    const allowed: Record<string, unknown> = {};
+    if (typeof req.body.description === 'string') allowed.description = req.body.description;
+    if (typeof req.body.discountValue === 'number' && req.body.discountValue > 0) {
+      allowed.discountValue = req.body.discountValue;
+    }
+    if (typeof req.body.maxUses === 'number' && req.body.maxUses >= 1) {
+      allowed.maxUses = req.body.maxUses;
+    }
+    if (typeof req.body.isActive === 'boolean') allowed.isActive = req.body.isActive;
+    if (req.body.expiresAt !== undefined) {
+      allowed.expiresAt = req.body.expiresAt ? new Date(req.body.expiresAt) : undefined;
+    }
+
+    const updated = await PromoCode.findByIdAndUpdate(req.params.id, { $set: allowed }, { new: true });
+    if (!updated) throw ApiError.notFound('Promo code not found');
+    sendSuccess(res, updated, 200, undefined, 'Promotional code updated');
   })
 );
 
@@ -572,6 +599,8 @@ router.get(
         uptimeSeconds: Math.round(process.uptime()),
         memoryRssMb: roundMoney(mem.rss / 1024 / 1024),
         memoryHeapUsedMb: roundMoney(mem.heapUsed / 1024 / 1024),
+        smtpConfigured: isSmtpConfigured(),
+        cronSecretConfigured: Boolean(env.CRON_SECRET),
         collections: {
           tenants: tenantCount,
           users: userCount,
@@ -580,6 +609,28 @@ router.get(
         },
       },
     });
+  })
+);
+
+router.post(
+  '/settings/test-email',
+  asyncHandler(async (req, res) => {
+    const recipient =
+      typeof req.body?.to === 'string' && req.body.to.includes('@')
+        ? req.body.to.trim()
+        : req.auth!.email;
+    const log = await sendTestSystemEmail(recipient);
+    sendSuccess(
+      res,
+      { log, smtpConfigured: isSmtpConfigured() },
+      200,
+      undefined,
+      log.status === 'SENT'
+        ? `Live test email delivered to ${recipient}`
+        : log.status === 'LOGGED_NO_SMTP'
+          ? 'SMTP env vars not set yet — test email logged in Email Logs'
+          : `SMTP failed: ${log.errorMessage || 'Check credentials'}`
+    );
   })
 );
 

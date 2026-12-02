@@ -335,3 +335,55 @@ export async function sendRenewalReminderEmail(params: {
     },
   });
 }
+
+export async function sendPasswordResetEmail(params: {
+  tenantId?: Types.ObjectId | null;
+  userName: string;
+  to: string;
+  code: string;
+}) {
+  const resetUrl = `${env.FRONTEND_URL}/reset-password?email=${encodeURIComponent(params.to)}&code=${encodeURIComponent(params.code)}`;
+  const html = wrapHtml(
+    'Password Reset Verification Code',
+    `<p>Hello <strong>${params.userName}</strong>,</p>
+     <p>We received a request to reset the password for your PharmaCookies account. Use the 6-digit verification code below (valid for <strong>15 minutes</strong>):</p>
+     <div style="background:#f5faf7;border:1px solid #cce3d6;border-radius:12px;padding:18px;margin:18px 0;text-align:center;">
+       <div style="font-size:12px;text-transform:uppercase;color:#4a6355;font-weight:700;">Verification Code</div>
+       <div style="font-size:32px;font-weight:900;letter-spacing:8px;color:#0E8F5B;font-family:monospace;margin-top:6px;">${params.code}</div>
+     </div>
+     <p>If you did not request a password reset, you can safely ignore this email — your account remains secure.</p>`,
+    'Reset Password Now',
+    resetUrl
+  );
+
+  return dispatchSystemEmail({
+    tenantId: params.tenantId ?? null,
+    pharmacyName: params.userName,
+    to: params.to,
+    subject: `[PharmaCookies] Password Reset Code: ${params.code}`,
+    text: `Hello ${params.userName}, your PharmaCookies password reset code is ${params.code} (valid for 15 minutes). Reset link: ${resetUrl}`,
+    html,
+    type: 'PASSWORD_RESET',
+    metadata: { expiresMinutes: 15 },
+  });
+}
+
+export async function sendTestSystemEmail(to: string) {
+  const html = wrapHtml(
+    'SMTP Email Configuration Verified',
+    `<p>Congratulations! Your PharmaCookies Cloud backend SMTP email delivery is working properly.</p>
+     <p>All automated registration alerts, Super Admin payment approvals, password resets, and 7-day subscription renewal reminders will now deliver straight to recipients&apos; inboxes.</p>`,
+    'Open Super Admin Console',
+    `${env.FRONTEND_URL}/admin/payments?tab=emails`
+  );
+
+  return dispatchSystemEmail({
+    tenantId: null,
+    pharmacyName: 'Platform SMTP Check',
+    to,
+    subject: '[PharmaCookies] Live SMTP Test Email Successful',
+    text: 'Your PharmaCookies Cloud SMTP email configuration is live and delivering properly.',
+    html,
+    type: 'TEST_EMAIL',
+  });
+}

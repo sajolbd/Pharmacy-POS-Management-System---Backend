@@ -3,6 +3,7 @@ import mongoose from 'mongoose';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app';
+import { EmailLog } from '../src/models/Platform';
 import { Subscription } from '../src/models/Subscription';
 import { seedPlatformData } from '../src/seeds/seedData';
 
@@ -774,5 +775,91 @@ describe('PharmaCookies Multi-Tenant SaaS Platform API', () => {
           log.to === 'owner@dhakacare.com' && log.type === 'RENEWAL_REMINDER_7D' && log.amount === 1490
       )
     ).toBe(true);
+  });
+
+  it('blocks unpaid instant checkout bypass, allows Super Admin live pricing updates, and supports forgot/reset password', async () => {
+    // 1. With requireAdminApproval=true, an active tenant CANNOT bypass payment via /subscription/checkout
+    const unpaidUpgrade = await request(app)
+      .post('/api/v1/tenant/subscription/checkout')
+      .set('Authorization', `Bearer ${greenLifeToken}`)
+      .send({
+        planCode: 'ENTERPRISE',
+        billingCycle: 'MONTHLY',
+        gateway: 'BKASH',
+      });
+    expect(unpaidUpgrade.status).toBe(403);
+    expect(unpaidUpgrade.body.code).toBe('PAYMENT_APPROVAL_REQUIRED');
+
+    // 2. Super Admin modifies BASIC plan pricing -> immediately reflected in public /auth/plans
+    const plansRes = await request(app)
+      .get('/api/v1/admin/plans')
+      .set('Authorization', `Bearer ${superAdminToken}`);
+    expect(plansRes.status).toBe(200);
+    const basicPlan = plansRes.body.data.find((p: { code: string }) => p.code === 'BASIC');
+    expect(basicPlan).toBeDefined();
+
+    const updatedPlan = await request(app)
+      .patch(`/api/v1/admin/plans/${basicPlan._id}`)
+      .set('Authorization', `Bearer ${superAdminToken}`)
+      .send({
+        monthlyPrice: 1990,
+        yearlyPrice: 19900,
+        tagline: 'Updated production pricing tier',
+      });
+    expect(updatedPlan.status).toBe(200);
+    expect(updatedPlan.body.data.monthlyPrice).toBe(1990);
+
+    const publicPlans = await request(app).get('/api/v1/auth/plans');
+    expect(publicPlans.status).toBe(200);
+    const publicBasic = publicPlans.body.data.find((p: { code: string }) => p.code === 'BASIC');
+    expect(publicBasic.monthlyPrice).toBe(1990);
+    expect(publicBasic.yearlyPrice).toBe(19900);
+
+    // 3. Forgot password -> extract 6-digit code from EmailLog -> reset password -> login works with new password
+    const forgotRes = await request(app)
+      .post('/api/v1/auth/forgot-password')
+      .send({ email: 'owner@dhakacare.com' });
+    expect(forgotRes.status).toBe(200);
+
+    const resetLog = await EmailLog.findOne({
+      to: 'owner@dhakacare.com',
+      type: 'PASSWORD_RESET',
+    })
+      .sort({ sentAt: -1 })
+      .lean();
+    expect(resetLog).toBeDefined();
+    const codeMatch = resetLog!.subject.match(/(\d{6})/);
+    expect(codeMatch).toBeTruthy();
+    const resetCode = codeMatch![1];
+
+    // Wrong code must fail
+    const badReset = await request(app).post('/api/v1/auth/reset-password').send({
+      email: 'owner@dhakacare.com',
+      code: '000000',
+      newPassword: 'NewStrongPassword@99',
+    });
+    expect(badReset.status).toBe(400);
+
+    // Valid code resets password
+    const okReset = await request(app).post('/api/v1/auth/reset-password').send({
+      email: 'owner@dhakacare.com',
+      code: resetCode,
+      newPassword: 'NewStrongPassword@99',
+    });
+    expect(okReset.status).toBe(200);
+
+    // Old password rejected, new password succeeds
+    const oldLogin = await request(app).post('/api/v1/auth/login').send({
+      email: 'owner@dhakacare.com',
+      password: 'Password@123',
+    });
+    expect(oldLogin.status).toBe(401);
+
+    const newLogin = await request(app).post('/api/v1/auth/login').send({
+      email: 'owner@dhakacare.com',
+      password: 'NewStrongPassword@99',
+    });
+    expect(newLogin.status).toBe(200);
+    expect(newLogin.body.data.accessToken).toBeTruthy();
   });
 });

@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { PERMISSIONS } from '../config/permissions';
 import { requirePermission, requireTenant } from '../middleware/auth';
 import { validateBody } from '../middleware/validate';
+import { PlatformSetting } from '../models/Platform';
 import { Subscription, SubscriptionPayment } from '../models/Subscription';
 import { SubscriptionPlan } from '../models/SubscriptionPlan';
 import { recordAuditLog } from '../services/auditService';
@@ -92,6 +93,23 @@ router.post(
         'Your pharmacy is awaiting Super Admin verification. Submit your payment proof using /subscription/submit-payment.',
         'TENANT_PENDING_APPROVAL'
       );
+    }
+
+    // Production Billing Protection: when admin approval is enabled, paid plans MUST go through TrxID verification
+    const platformSettings = await PlatformSetting.findOne({ key: 'default' }).lean();
+    const requireApproval = platformSettings?.subscriptionConfig?.requireAdminApproval ?? true;
+    if (requireApproval && req.body.planCode !== 'FREE') {
+      const pricing = await calculateSubscriptionPrice(
+        req.body.planCode,
+        req.body.billingCycle,
+        req.body.promoCode
+      );
+      if (pricing.finalAmount > 0) {
+        throw ApiError.forbidden(
+          'Paid plan upgrades and renewals require payment verification by Super Admin. Please submit your bKash/Nagad/Bank TrxID.',
+          'PAYMENT_APPROVAL_REQUIRED'
+        );
+      }
     }
 
     const result = await changeTenantSubscription({

@@ -77,6 +77,8 @@ export interface IUser extends Document {
   defaultBranchId?: Types.ObjectId;
   isActive: boolean;
   lastLoginAt?: Date;
+  resetPasswordCodeHash?: string;
+  resetPasswordExpiresAt?: Date;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -95,6 +97,8 @@ const userSchema = new Schema<IUser>(
     defaultBranchId: { type: Schema.Types.ObjectId, ref: 'Branch' },
     isActive: { type: Boolean, default: true },
     lastLoginAt: { type: Date },
+    resetPasswordCodeHash: { type: String, select: false },
+    resetPasswordExpiresAt: { type: Date, select: false },
   },
   { timestamps: true }
 );

@@ -73,6 +73,8 @@ export function createApp() {
       message: { success: false, code: 'RATE_LIMITED', error: 'Too many login attempts.' },
     });
     app.use('/api/v1/auth/login', authLimiter);
+    app.use('/api/v1/auth/forgot-password', authLimiter);
+    app.use('/api/v1/auth/reset-password', authLimiter);
     app.use('/api/v1/', apiLimiter);
   }
 
@@ -116,13 +118,18 @@ export function createApp() {
       const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
       const querySecret = typeof req.query.secret === 'string' ? req.query.secret : '';
 
-      if (
-        env.CRON_SECRET &&
-        !isVercelCron &&
-        bearerToken !== env.CRON_SECRET &&
-        querySecret !== env.CRON_SECRET
-      ) {
-        return res.status(401).json({ success: false, error: 'Unauthorized cron invocation' });
+      const hasValidSecret =
+        Boolean(env.CRON_SECRET) &&
+        (bearerToken === env.CRON_SECRET || querySecret === env.CRON_SECRET);
+
+      if (env.CRON_SECRET) {
+        if (!isVercelCron && !hasValidSecret) {
+          return res.status(401).json({ success: false, error: 'Unauthorized cron invocation' });
+        }
+      } else if (env.NODE_ENV === 'production' && !isVercelCron) {
+        return res
+          .status(401)
+          .json({ success: false, error: 'Cron endpoint restricted to Vercel Cron or CRON_SECRET' });
       }
 
       const result = await runBillingRenewalReminders({ reminderWindowDays: 7 });
