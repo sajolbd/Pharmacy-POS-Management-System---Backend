@@ -14,6 +14,7 @@ import { Tenant } from '../models/Tenant';
 import { recordAuditLog } from '../services/auditService';
 import { getUpcomingRenewalQueue } from '../services/billingReminderService';
 import { isSmtpConfigured, sendTestSystemEmail } from '../services/emailService';
+import { clearGracePeriodCache } from '../services/gracePeriodService';
 import {
   changeTenantSubscription,
   ensureDefaultPlans,
@@ -643,6 +644,7 @@ router.patch(
       { $set: updates },
       { upsert: true, new: true }
     );
+    clearGracePeriodCache();
 
     await recordAuditLog({
       tenantId: null,

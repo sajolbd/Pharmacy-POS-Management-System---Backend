@@ -598,10 +598,17 @@ export async function approvePaymentAndActivateTenant(params: {
   const plan = await SubscriptionPlan.findOne({ code: planCode }).lean();
   const periodDays = billingCycle === 'YEARLY' ? 365 : 30;
 
-  // If renewing an already active unexpired subscription, extend from its existing currentPeriodEnd!
-  const baseDate =
-    sub && sub.status === 'ACTIVE' && sub.currentPeriodEnd > now ? sub.currentPeriodEnd : now;
-  const nextPeriodEnd = new Date(baseDate.getTime() + periodDays * 86400000);
+  // Renewing an active subscription extends from its existing currentPeriodEnd.
+  // Renewing during the grace window (PAST_DUE) also keeps the original billing date
+  // (grace days are not free extra days). Locked/expired accounts restart from today.
+  const keepsBillingAnchor =
+    sub &&
+    ((sub.status === 'ACTIVE' && sub.currentPeriodEnd > now) || sub.status === 'PAST_DUE');
+  const baseDate = keepsBillingAnchor && sub ? sub.currentPeriodEnd : now;
+  const anchoredEnd = new Date(baseDate.getTime() + periodDays * 86400000);
+  // Safety: never grant a period that already ended (e.g. grace shortened after the fact)
+  const nextPeriodEnd =
+    anchoredEnd > now ? anchoredEnd : new Date(now.getTime() + periodDays * 86400000);
 
   if (payment) {
     payment.status = 'COMPLETED';

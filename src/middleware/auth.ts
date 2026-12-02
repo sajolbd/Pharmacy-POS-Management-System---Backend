@@ -7,6 +7,11 @@ import { Branch, Role, User } from '../models/Identity';
 import { IPlanFeatures, IPlanLimits, PlanCode, SubscriptionPlan } from '../models/SubscriptionPlan';
 import { ITenant, Tenant } from '../models/Tenant';
 import { Subscription } from '../models/Subscription';
+import {
+  evaluateGracePeriod,
+  getGracePeriodDays,
+  isGraceEligible,
+} from '../services/gracePeriodService';
 import { ApiError } from '../utils/ApiError';
 
 export interface AuthContext {
@@ -167,16 +172,25 @@ export function requireTenant(options: { allowInactiveSubscription?: boolean } =
         : await Subscription.findOne({ tenantId: tenant._id }).sort({ createdAt: -1 });
 
       const now = new Date();
-      if (
-        subscription &&
-        (subscription.status === 'ACTIVE' || subscription.status === 'TRIAL') &&
-        subscription.currentPeriodEnd < now &&
-        subscription.planCode !== 'FREE'
-      ) {
-        subscription.status = 'EXPIRED';
-        await subscription.save();
-        tenant.status = 'PAST_DUE';
-        await tenant.save();
+      if (subscription && subscription.planCode !== 'FREE' && subscription.currentPeriodEnd < now) {
+        if (isGraceEligible(subscription)) {
+          // Paid plan: allow a grace window (Super Admin `gracePeriodDays`) before locking
+          const graceDays = await getGracePeriodDays();
+          const grace = evaluateGracePeriod(subscription.currentPeriodEnd, graceDays, now);
+          if (grace.state === 'GRACE' && subscription.status !== 'PAST_DUE') {
+            subscription.status = 'PAST_DUE';
+            await subscription.save();
+          } else if (grace.state === 'LOCKED') {
+            subscription.status = 'EXPIRED';
+            tenant.status = 'PAST_DUE';
+            await Promise.all([subscription.save(), tenant.save()]);
+          }
+        } else if (subscription.status === 'TRIAL') {
+          // Unpaid trials lock immediately at period end (no grace)
+          subscription.status = 'EXPIRED';
+          tenant.status = 'PAST_DUE';
+          await Promise.all([subscription.save(), tenant.save()]);
+        }
       }
 
       if (

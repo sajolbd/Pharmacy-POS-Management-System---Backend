@@ -290,11 +290,19 @@ export async function sendRenewalReminderEmail(params: {
   amount: number;
   dueDate: Date;
   daysLeft: number;
+  /** When set and in the future, the account is in its grace window and locks on this date. */
+  graceEndsAt?: Date;
 }) {
   const gw = await getGatewayNumbers();
   const isPastDue = params.daysLeft <= 0;
+  const inGrace = Boolean(isPastDue && params.graceEndsAt && params.graceEndsAt.getTime() > Date.now());
+  const graceLine = inGrace
+    ? ` Your POS will keep working during the grace period, but it will be <strong>locked on ${formatDateNice(params.graceEndsAt!)}</strong> if payment is not received.`
+    : ' Please complete your payment to immediately restore full POS &amp; Pharmacy access.';
   const title = isPastDue
-    ? `Subscription Expired — Renew ${params.pharmacyName} Now`
+    ? inGrace
+      ? `Payment Overdue — ${params.pharmacyName} locks on ${formatDateNice(params.graceEndsAt!)}`
+      : `Subscription Expired — Renew ${params.pharmacyName} Now`
     : `Payment Reminder: ${params.daysLeft} Day(s) Left to Renew (${formatBdt(params.amount)})`;
 
   const html = wrapHtml(
@@ -302,7 +310,7 @@ export async function sendRenewalReminderEmail(params: {
     `<p>Hello <strong>${params.pharmacyName}</strong>,</p>
      <p>${
        isPastDue
-         ? `Your <strong>${params.planName} (${params.billingCycle})</strong> subscription expired on <strong>${formatDateNice(params.dueDate)}</strong>. Please complete your payment to immediately restore full POS &amp; Pharmacy access.`
+         ? `Your <strong>${params.planName} (${params.billingCycle})</strong> subscription expired on <strong>${formatDateNice(params.dueDate)}</strong>.${graceLine}`
          : `This is an automatic reminder that your <strong>${params.planName} (${params.billingCycle})</strong> subscription will renew in <strong>${params.daysLeft} day(s)</strong> on <strong>${formatDateNice(params.dueDate)}</strong>.`
      }</p>
      <div style="background:#fffbeb;border:1px solid #fcd34d;border-radius:12px;padding:16px;margin:16px 0;">
@@ -321,7 +329,9 @@ export async function sendRenewalReminderEmail(params: {
     pharmacyName: params.pharmacyName,
     to: params.ownerEmail,
     subject: isPastDue
-      ? `[Past Due] Renew ${params.pharmacyName} — ${formatBdt(params.amount)} Due`
+      ? inGrace
+        ? `[Payment Overdue] ${params.pharmacyName} locks on ${formatDateNice(params.graceEndsAt!)} — ${formatBdt(params.amount)} Due`
+        : `[Past Due] Renew ${params.pharmacyName} — ${formatBdt(params.amount)} Due`
       : `[Renewal Reminder - ${params.daysLeft}d Left] ${params.pharmacyName} — Payable ${formatBdt(params.amount)}`,
     text: `Reminder for ${params.pharmacyName}: Your ${params.planName} (${params.billingCycle}) payment of ${formatBdt(params.amount)} is due on ${formatDateNice(params.dueDate)} (${params.daysLeft} days left). Pay via bKash (${gw.bkash}) or Nagad (${gw.nagad}) at ${env.FRONTEND_URL}/dashboard/subscription.`,
     html,
@@ -332,6 +342,7 @@ export async function sendRenewalReminderEmail(params: {
       planName: params.planName,
       billingCycle: params.billingCycle,
       dueDate: params.dueDate.toISOString(),
+      ...(inGrace ? { graceEndsAt: params.graceEndsAt!.toISOString() } : {}),
     },
   });
 }

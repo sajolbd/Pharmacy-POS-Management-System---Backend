@@ -777,6 +777,87 @@ describe('PharmaCookies Multi-Tenant SaaS Platform API', () => {
     ).toBe(true);
   });
 
+  it('keeps a paid pharmacy usable during the grace period, anchors early renewal, then locks after grace', async () => {
+    const DAY = 86400000;
+    const login = await request(app)
+      .post('/api/v1/auth/login')
+      .send({ email: 'owner@dhakacare.com', password: 'Password@123' });
+    expect(login.status).toBe(200);
+    const token = login.body.data.accessToken;
+    const tenantId = login.body.data.tenant._id;
+
+    // Super Admin grace period = 5 days
+    const cfg = await request(app)
+      .patch('/api/v1/admin/settings')
+      .set('Authorization', `Bearer ${superAdminToken}`)
+      .send({ 'subscriptionConfig.gracePeriodDays': 5 });
+    expect(cfg.status).toBe(200);
+
+    // 1. Period ended 2 days ago -> GRACE: operations still allowed
+    const twoDaysAgo = new Date(Date.now() - 2 * DAY);
+    await Subscription.updateOne(
+      { tenantId, status: 'ACTIVE' },
+      { $set: { currentPeriodEnd: twoDaysAgo, lastReminderSentAt: null } }
+    );
+    const graceMeds = await request(app)
+      .get('/api/v1/medicines?limit=1')
+      .set('Authorization', `Bearer ${token}`);
+    expect(graceMeds.status).toBe(200);
+
+    const graceSub = await Subscription.findOne({ tenantId }).sort({ createdAt: -1 }).lean();
+    expect(graceSub?.status).toBe('PAST_DUE');
+
+    const me = await request(app).get('/api/v1/auth/me').set('Authorization', `Bearer ${token}`);
+    expect(me.status).toBe(200);
+    expect(me.body.data.tenant.status).toBe('ACTIVE');
+    expect(me.body.data.renewalInfo.inGracePeriod).toBe(true);
+    expect(me.body.data.renewalInfo.graceDaysLeft).toBe(3);
+    expect(me.body.data.renewalInfo.isExpired).toBe(false);
+
+    // Reminder sweep sends a grace overdue notice (not a lock)
+    const sweep = await request(app)
+      .post('/api/v1/admin/billing/run-reminders')
+      .set('Authorization', `Bearer ${superAdminToken}`)
+      .send({ reminderWindowDays: 7 });
+    expect(sweep.status).toBe(200);
+    const notice = sweep.body.data.details.find((d: { tenantId: string }) => d.tenantId === tenantId);
+    expect(notice?.action).toBe('GRACE_OVERDUE_NOTICE');
+
+    // 2. Paying during grace keeps the original billing date (old end + 30 days)
+    const renew = await request(app)
+      .post(`/api/v1/admin/tenants/${tenantId}/approve-payment`)
+      .set('Authorization', `Bearer ${superAdminToken}`)
+      .send({ notes: 'Paid during grace' });
+    expect(renew.status).toBe(200);
+    const renewedEnd = new Date(renew.body.data.subscription.currentPeriodEnd).getTime();
+    expect(Math.abs(renewedEnd - (twoDaysAgo.getTime() + 30 * DAY))).toBeLessThan(5000);
+
+    // 3. Period ended 6 days ago (grace 5) -> LOCKED with 402
+    await Subscription.updateOne(
+      { tenantId, status: 'ACTIVE' },
+      { $set: { currentPeriodEnd: new Date(Date.now() - 6 * DAY) } }
+    );
+    const lockedMeds = await request(app)
+      .get('/api/v1/medicines?limit=1')
+      .set('Authorization', `Bearer ${token}`);
+    expect(lockedMeds.status).toBe(402);
+    const lockedSub = await Subscription.findOne({ tenantId }).sort({ createdAt: -1 }).lean();
+    expect(lockedSub?.status).toBe('EXPIRED');
+
+    // 4. Renewing after lock restarts from today
+    const reactivate = await request(app)
+      .post(`/api/v1/admin/tenants/${tenantId}/approve-payment`)
+      .set('Authorization', `Bearer ${superAdminToken}`)
+      .send({ notes: 'Paid after lock' });
+    expect(reactivate.status).toBe(200);
+    const restartedEnd = new Date(reactivate.body.data.subscription.currentPeriodEnd).getTime();
+    expect(Math.abs(restartedEnd - (Date.now() + 30 * DAY))).toBeLessThan(10000);
+    const unlocked = await request(app)
+      .get('/api/v1/medicines?limit=1')
+      .set('Authorization', `Bearer ${token}`);
+    expect(unlocked.status).toBe(200);
+  });
+
   it('blocks unpaid instant checkout bypass, allows Super Admin live pricing updates, and supports forgot/reset password', async () => {
     // 1. With requireAdminApproval=true, an active tenant CANNOT bypass payment via /subscription/checkout
     const unpaidUpgrade = await request(app)

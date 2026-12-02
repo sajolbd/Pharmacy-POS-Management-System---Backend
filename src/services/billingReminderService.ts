@@ -3,6 +3,7 @@ import { Subscription } from '../models/Subscription';
 import { SubscriptionPlan } from '../models/SubscriptionPlan';
 import { Tenant } from '../models/Tenant';
 import { sendRenewalReminderEmail } from './emailService';
+import { evaluateGracePeriod, getGracePeriodDays, isGraceEligible } from './gracePeriodService';
 
 const DAY_MS = 86400000;
 
@@ -24,14 +25,16 @@ export async function runBillingRenewalReminders(options: {
     subFilter.currentPeriodEnd = { $lte: windowEnd };
   }
 
-  const [subs, plans] = await Promise.all([
+  const [subs, plans, graceDays] = await Promise.all([
     Subscription.find(subFilter).sort({ currentPeriodEnd: 1 }),
     SubscriptionPlan.find().lean(),
+    getGracePeriodDays(),
   ]);
   const planMap = new Map(plans.map((p) => [p.code, p]));
 
   let remindersSent = 0;
   let expiredCount = 0;
+  let graceStarted = 0;
   const details: Array<{
     tenantId: string;
     pharmacyName: string;
@@ -62,12 +65,27 @@ export async function runBillingRenewalReminders(options: {
     const daysLeft = Math.ceil((sub.currentPeriodEnd.getTime() - now.getTime()) / DAY_MS);
     const isForced = Boolean(options.forceTenantId);
 
-    // 1. Mark expired if period has passed
-    if (daysLeft <= 0 && (sub.status === 'ACTIVE' || sub.status === 'TRIAL')) {
-      sub.status = 'EXPIRED';
-      tenant.status = 'PAST_DUE';
-      await Promise.all([sub.save(), tenant.save()]);
-      expiredCount += 1;
+    // 1. Period passed: paid plans enter grace (PAST_DUE) then lock (EXPIRED); trials lock at once
+    let graceEndsAt: Date | undefined;
+    let justLocked = false;
+    if (daysLeft <= 0) {
+      const grace = isGraceEligible(sub)
+        ? evaluateGracePeriod(sub.currentPeriodEnd, graceDays, now)
+        : null;
+      graceEndsAt = grace?.graceEndsAt;
+      if (grace?.state === 'GRACE') {
+        if (sub.status !== 'PAST_DUE') {
+          sub.status = 'PAST_DUE';
+          await sub.save();
+          graceStarted += 1;
+        }
+      } else if (sub.status !== 'EXPIRED') {
+        sub.status = 'EXPIRED';
+        tenant.status = 'PAST_DUE';
+        await Promise.all([sub.save(), tenant.save()]);
+        expiredCount += 1;
+        justLocked = true;
+      }
     }
 
     // 2. Skip if reminder was already sent recently for this same period (unless forced)
@@ -77,7 +95,9 @@ export async function runBillingRenewalReminders(options: {
 
     const shouldSend =
       isForced ||
-      (daysLeft <= 0 && hoursSinceLast >= 72) ||
+      justLocked ||
+      // During grace: daily overdue notice; after lock: every 3 days
+      (daysLeft <= 0 && hoursSinceLast >= (sub.status === 'PAST_DUE' ? 20 : 72)) ||
       (daysLeft > 0 && daysLeft <= windowDays && !sub.lastReminderSentAt) ||
       (daysLeft > 0 &&
         daysLeft <= 2 &&
@@ -95,6 +115,7 @@ export async function runBillingRenewalReminders(options: {
       amount: renewalAmount,
       dueDate: sub.currentPeriodEnd,
       daysLeft,
+      graceEndsAt: sub.status === 'PAST_DUE' ? graceEndsAt : undefined,
     });
 
     sub.lastReminderSentAt = now;
@@ -108,7 +129,12 @@ export async function runBillingRenewalReminders(options: {
       email: tenant.profile.email,
       amount: renewalAmount,
       daysLeft,
-      action: daysLeft <= 0 ? 'PAST_DUE_NOTICE' : 'RENEWAL_REMINDER',
+      action:
+        daysLeft > 0
+          ? 'RENEWAL_REMINDER'
+          : sub.status === 'PAST_DUE'
+            ? 'GRACE_OVERDUE_NOTICE'
+            : 'PAST_DUE_NOTICE',
       emailStatus: log.status,
     });
   }
@@ -117,6 +143,8 @@ export async function runBillingRenewalReminders(options: {
     checked: subs.length,
     remindersSent,
     expiredCount,
+    graceStarted,
+    gracePeriodDays: graceDays,
     details,
   };
 }

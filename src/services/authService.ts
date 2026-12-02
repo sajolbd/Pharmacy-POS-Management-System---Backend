@@ -19,6 +19,12 @@ import {
 } from './emailService';
 import { nextSequenceNumber } from './sequenceService';
 import {
+  DEFAULT_GRACE_PERIOD_DAYS,
+  evaluateGracePeriod,
+  isGraceEligible,
+  normalizeGraceDays,
+} from './gracePeriodService';
+import {
   changeTenantSubscription,
   createPendingRegistrationSubscription,
   ensureDefaultPlans,
@@ -463,6 +469,14 @@ export async function buildSessionPayload(userId: Types.ObjectId) {
   const daysUntilExpiry = subscription?.currentPeriodEnd
     ? Math.ceil((new Date(subscription.currentPeriodEnd).getTime() - Date.now()) / 86400000)
     : null;
+  const graceDays = normalizeGraceDays(
+    platformSettings?.subscriptionConfig?.gracePeriodDays ?? DEFAULT_GRACE_PERIOD_DAYS
+  );
+  const graceEval =
+    subscription && subscription.currentPeriodEnd && isGraceEligible(subscription)
+      ? evaluateGracePeriod(new Date(subscription.currentPeriodEnd), graceDays)
+      : null;
+  const inGracePeriod = graceEval?.state === 'GRACE' && tenant?.status !== 'PAST_DUE';
   const renewalInfo =
     subscription && subscription.planCode !== 'FREE'
       ? {
@@ -475,10 +489,15 @@ export async function buildSessionPayload(userId: Types.ObjectId) {
             daysUntilExpiry !== null &&
             daysUntilExpiry > 0 &&
             daysUntilExpiry <= 7,
+          inGracePeriod,
+          gracePeriodDays: graceDays,
+          graceEndsAt: inGracePeriod ? graceEval!.graceEndsAt : null,
+          graceDaysLeft: inGracePeriod ? graceEval!.graceDaysLeft : 0,
           isExpired:
-            subscription.status === 'EXPIRED' ||
-            tenant?.status === 'PAST_DUE' ||
-            (daysUntilExpiry !== null && daysUntilExpiry <= 0),
+            !inGracePeriod &&
+            (subscription.status === 'EXPIRED' ||
+              tenant?.status === 'PAST_DUE' ||
+              (daysUntilExpiry !== null && daysUntilExpiry <= 0)),
         }
       : null;
 
