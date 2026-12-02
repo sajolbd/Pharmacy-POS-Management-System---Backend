@@ -114,13 +114,13 @@ const platformSettingSchema = new Schema<IPlatformSetting>(
       bkash: {
         enabled: { type: Boolean, default: true },
         sandbox: { type: Boolean, default: true },
-        merchantNumber: { type: String, default: '01700-112233' },
+        merchantNumber: { type: String, default: '01779024048' },
         appKey: { type: String, default: '' },
       },
       nagad: {
         enabled: { type: Boolean, default: true },
         sandbox: { type: Boolean, default: true },
-        merchantNumber: { type: String, default: '01800-445566' },
+        merchantNumber: { type: String, default: '01779024048' },
         merchantId: { type: String, default: '' },
       },
       sslcommerz: {

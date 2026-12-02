@@ -117,8 +117,8 @@ export async function dispatchSystemEmail(params: {
 async function getGatewayNumbers() {
   const settings = await PlatformSetting.findOne({ key: 'default' }).lean();
   return {
-    bkash: settings?.paymentGateways?.bkash?.merchantNumber || '01700-112233',
-    nagad: settings?.paymentGateways?.nagad?.merchantNumber || '01800-445566',
+    bkash: settings?.paymentGateways?.bkash?.merchantNumber || '01779024048',
+    nagad: settings?.paymentGateways?.nagad?.merchantNumber || '01779024048',
     supportEmail: settings?.branding?.supportEmail || 'superadmin@pharmacookies.com',
   };
 }

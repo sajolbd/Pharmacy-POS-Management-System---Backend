@@ -554,8 +554,8 @@ export async function buildSessionPayload(userId: Types.ObjectId) {
     latestPayment,
     renewalInfo,
     paymentInstructions: {
-      bkashNumber: platformSettings?.paymentGateways?.bkash?.merchantNumber || '01700-112233',
-      nagadNumber: platformSettings?.paymentGateways?.nagad?.merchantNumber || '01800-445566',
+      bkashNumber: platformSettings?.paymentGateways?.bkash?.merchantNumber || '01779024048',
+      nagadNumber: platformSettings?.paymentGateways?.nagad?.merchantNumber || '01779024048',
       supportPhone: platformSettings?.branding?.supportPhone || '+880 1700-000000',
       supportEmail: platformSettings?.branding?.supportEmail || 'support@pharmacookies.com',
     },

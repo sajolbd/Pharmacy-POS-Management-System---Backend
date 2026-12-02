@@ -96,8 +96,8 @@ router.get(
     const settings = await PlatformSetting.findOne({ key: 'default' }).lean();
     sendSuccess(res, {
       requireAdminApproval: settings?.subscriptionConfig?.requireAdminApproval ?? true,
-      bkashNumber: settings?.paymentGateways?.bkash?.merchantNumber || '01700-112233',
-      nagadNumber: settings?.paymentGateways?.nagad?.merchantNumber || '01800-445566',
+      bkashNumber: settings?.paymentGateways?.bkash?.merchantNumber || '01779024048',
+      nagadNumber: settings?.paymentGateways?.nagad?.merchantNumber || '01779024048',
       sslcommerzEnabled: settings?.paymentGateways?.sslcommerz?.enabled ?? true,
       supportPhone: settings?.branding?.supportPhone || '+880 1700-000000',
       supportEmail: settings?.branding?.supportEmail || 'support@pharmacookies.com',
