@@ -153,7 +153,7 @@ export async function getUpcomingRenewalQueue(withinDays = 14) {
   const now = new Date();
   const cutoff = new Date(now.getTime() + withinDays * DAY_MS);
 
-  const [subs, plans] = await Promise.all([
+  const [subs, plans, graceDays] = await Promise.all([
     Subscription.find({
       planCode: { $ne: 'FREE' },
       status: { $in: ['ACTIVE', 'TRIAL', 'PAST_DUE', 'EXPIRED'] },
@@ -162,6 +162,7 @@ export async function getUpcomingRenewalQueue(withinDays = 14) {
       .sort({ currentPeriodEnd: 1 })
       .lean(),
     SubscriptionPlan.find().lean(),
+    getGracePeriodDays(),
   ]);
 
   const planMap = new Map(plans.map((p) => [p.code, p]));
@@ -184,6 +185,10 @@ export async function getUpcomingRenewalQueue(withinDays = 14) {
           ? plan?.yearlyPrice || 0
           : plan?.monthlyPrice || 0;
     const daysLeft = Math.ceil((new Date(sub.currentPeriodEnd).getTime() - now.getTime()) / DAY_MS);
+    const graceEval = isGraceEligible(sub)
+      ? evaluateGracePeriod(new Date(sub.currentPeriodEnd), graceDays, now)
+      : null;
+    const inGracePeriod = graceEval?.state === 'GRACE' && tenant.status !== 'PAST_DUE';
 
     queue.push({
       tenantId: tenant._id,
@@ -192,12 +197,17 @@ export async function getUpcomingRenewalQueue(withinDays = 14) {
       ownerEmail: tenant.profile.email,
       phone: tenant.profile.phone,
       tenantStatus: tenant.status,
+      subscriptionStatus: sub.status,
       planCode: sub.planCode,
       planName: plan?.name || sub.planCode,
       billingCycle: sub.billingCycle,
       renewalAmount: amount,
+      startDate: sub.currentPeriodStart || sub.startDate,
       dueDate: sub.currentPeriodEnd,
       daysLeft,
+      inGracePeriod,
+      graceEndsAt: inGracePeriod ? graceEval!.graceEndsAt : null,
+      graceDaysLeft: inGracePeriod ? graceEval!.graceDaysLeft : 0,
       lastReminderSentAt: sub.lastReminderSentAt || null,
     });
   }

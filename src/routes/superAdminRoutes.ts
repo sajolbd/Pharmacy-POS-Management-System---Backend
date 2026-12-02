@@ -14,7 +14,12 @@ import { Tenant } from '../models/Tenant';
 import { recordAuditLog } from '../services/auditService';
 import { getUpcomingRenewalQueue } from '../services/billingReminderService';
 import { isSmtpConfigured, sendTestSystemEmail } from '../services/emailService';
-import { clearGracePeriodCache } from '../services/gracePeriodService';
+import {
+  clearGracePeriodCache,
+  evaluateGracePeriod,
+  getGracePeriodDays,
+  isGraceEligible,
+} from '../services/gracePeriodService';
 import {
   changeTenantSubscription,
   ensureDefaultPlans,
@@ -65,6 +70,9 @@ router.get(
       pendingApprovalTenants,
       pendingPaymentsCount,
       upcomingRenewals,
+      allOverviewSubs,
+      allPlans,
+      graceDays,
     ] = await Promise.all([
       Tenant.countDocuments(),
       Tenant.countDocuments({ status: 'ACTIVE' }),
@@ -119,15 +127,32 @@ router.get(
       Tenant.find({ status: 'PENDING_APPROVAL' }).sort({ createdAt: -1 }).limit(20).lean(),
       SubscriptionPayment.countDocuments({ status: 'PENDING' }),
       getUpcomingRenewalQueue(7),
+      Subscription.find({ status: { $in: ['ACTIVE', 'TRIAL', 'PAST_DUE', 'EXPIRED'] } })
+        .sort({ currentPeriodEnd: 1 })
+        .limit(50)
+        .lean(),
+      SubscriptionPlan.find().lean(),
+      getGracePeriodDays(),
     ]);
 
     const pendingIds = pendingApprovalTenants.map((t) => t._id);
-    const [pendingPaymentsList, pendingSubsList] = pendingIds.length
-      ? await Promise.all([
-          SubscriptionPayment.find({ tenantId: { $in: pendingIds } }).sort({ createdAt: -1 }).lean(),
-          Subscription.find({ tenantId: { $in: pendingIds } }).sort({ createdAt: -1 }).lean(),
-        ])
-      : [[], []];
+    const recentTenantIds = recentTenants.map((t) => t._id);
+    const subTenantIds = allOverviewSubs.map((s) => s.tenantId);
+
+    const [pendingPaymentsList, pendingSubsList, recentTenantSubs, subTenants] = await Promise.all([
+      pendingIds.length
+        ? SubscriptionPayment.find({ tenantId: { $in: pendingIds } }).sort({ createdAt: -1 }).lean()
+        : Promise.resolve([]),
+      pendingIds.length
+        ? Subscription.find({ tenantId: { $in: pendingIds } }).sort({ createdAt: -1 }).lean()
+        : Promise.resolve([]),
+      recentTenantIds.length
+        ? Subscription.find({ tenantId: { $in: recentTenantIds } }).sort({ createdAt: -1 }).lean()
+        : Promise.resolve([]),
+      subTenantIds.length
+        ? Tenant.find({ _id: { $in: subTenantIds } }).lean()
+        : Promise.resolve([]),
+    ]);
 
     const pendingPayByTenant = new Map<string, (typeof pendingPaymentsList)[number]>();
     for (const p of pendingPaymentsList) {
@@ -139,6 +164,85 @@ router.get(
       const k = s.tenantId.toString();
       if (!pendingSubByTenant.has(k)) pendingSubByTenant.set(k, s);
     }
+
+    const recentSubByTenant = new Map<string, (typeof recentTenantSubs)[number]>();
+    for (const s of recentTenantSubs) {
+      const k = s.tenantId.toString();
+      if (!recentSubByTenant.has(k)) recentSubByTenant.set(k, s);
+    }
+
+    const planNameMap = new Map(allPlans.map((p) => [p.code, p]));
+    const subTenantMap = new Map(subTenants.map((t) => [t._id.toString(), t]));
+
+    const activeSubscriptionsList = allOverviewSubs
+      .map((sub) => {
+        const tenant = subTenantMap.get(sub.tenantId.toString());
+        if (!tenant || tenant.status === 'SUSPENDED' || tenant.status === 'CANCELLED') return null;
+        if (
+          tenant.activeSubscriptionId &&
+          tenant.activeSubscriptionId.toString() !== sub._id.toString()
+        ) {
+          return null;
+        }
+        const plan = planNameMap.get(sub.planCode);
+        const daysLeft = Math.ceil(
+          (new Date(sub.currentPeriodEnd).getTime() - now.getTime()) / 86400000
+        );
+        const graceEval = isGraceEligible(sub)
+          ? evaluateGracePeriod(new Date(sub.currentPeriodEnd), graceDays, now)
+          : null;
+        const inGracePeriod = graceEval?.state === 'GRACE' && tenant.status !== 'PAST_DUE';
+        const amount =
+          sub.finalAmount > 0
+            ? sub.finalAmount
+            : sub.billingCycle === 'YEARLY'
+              ? plan?.yearlyPrice || 0
+              : plan?.monthlyPrice || 0;
+
+        return {
+          _id: sub._id,
+          tenantId: tenant._id,
+          tenantCode: tenant.tenantCode,
+          pharmacyName: tenant.name,
+          ownerEmail: tenant.profile.email,
+          phone: tenant.profile.phone,
+          tenantStatus: tenant.status,
+          subscriptionStatus: sub.status,
+          planCode: sub.planCode,
+          planName: plan?.name || sub.planCode,
+          billingCycle: sub.billingCycle,
+          startDate: sub.currentPeriodStart || sub.startDate,
+          validUntil: sub.currentPeriodEnd,
+          daysLeft,
+          amount,
+          inGracePeriod,
+          graceEndsAt: inGracePeriod ? graceEval!.graceEndsAt : null,
+          graceDaysLeft: inGracePeriod ? graceEval!.graceDaysLeft : 0,
+        };
+      })
+      .filter((row): row is NonNullable<typeof row> => row !== null)
+      .slice(0, 25);
+
+    const enrichedRecentTenants = recentTenants.map((t) => {
+      const sub = recentSubByTenant.get(t._id.toString()) || null;
+      const daysLeft = sub?.currentPeriodEnd
+        ? Math.ceil((new Date(sub.currentPeriodEnd).getTime() - now.getTime()) / 86400000)
+        : null;
+      return {
+        ...t,
+        subscription: sub
+          ? {
+              planCode: sub.planCode,
+              billingCycle: sub.billingCycle,
+              status: sub.status,
+              startDate: sub.currentPeriodStart || sub.startDate,
+              validUntil: sub.currentPeriodEnd,
+              daysLeft,
+              finalAmount: sub.finalAmount,
+            }
+          : null,
+      };
+    });
 
     const pendingApprovals = pendingApprovalTenants.map((t) => ({
       ...t,
@@ -200,7 +304,8 @@ router.get(
       })),
       pendingApprovals,
       upcomingRenewals,
-      recentTenants,
+      activeSubscriptionsList,
+      recentTenants: enrichedRecentTenants,
       recentPayments,
     });
   })

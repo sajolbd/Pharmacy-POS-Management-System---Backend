@@ -740,6 +740,25 @@ describe('PharmaCookies Multi-Tenant SaaS Platform API', () => {
     expect(meRes.body.data.renewalInfo.renewalAmount).toBe(1490);
     expect(meRes.body.data.renewalInfo.daysUntilExpiry).toBeLessThanOrEqual(6);
 
+    // Super Admin overview exposes subscription start/expiry dates AND 7-day expiry notification
+    const adminDash = await request(app)
+      .get('/api/v1/admin/overview')
+      .set('Authorization', `Bearer ${superAdminToken}`);
+    expect(adminDash.status).toBe(200);
+    const expiryAlert = adminDash.body.data.upcomingRenewals.find(
+      (r: { tenantId: string }) => r.tenantId === dhakaTenantId
+    );
+    expect(expiryAlert).toBeDefined();
+    expect(expiryAlert.startDate).toBeTruthy();
+    expect(expiryAlert.dueDate).toBeTruthy();
+    expect(expiryAlert.daysLeft).toBeLessThanOrEqual(6);
+    const activeRow = adminDash.body.data.activeSubscriptionsList.find(
+      (s: { tenantId: string }) => s.tenantId === dhakaTenantId
+    );
+    expect(activeRow).toBeDefined();
+    expect(activeRow.startDate).toBeTruthy();
+    expect(activeRow.validUntil).toBeTruthy();
+
     // Cron / Super Admin reminder runner sends the 7-day email with amount 1490
     const sweep1 = await request(app)
       .post('/api/v1/admin/billing/run-reminders')
