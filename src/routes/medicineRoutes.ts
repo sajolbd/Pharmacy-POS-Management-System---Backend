@@ -12,6 +12,7 @@ import { validateBody } from '../middleware/validate';
 import { InventoryBatch, StockMovement } from '../models/Inventory';
 import { Medicine } from '../models/Medicine';
 import { Supplier } from '../models/Purchase';
+import { BD_PHARMA_CATALOG, syncBdPharmaCatalogForTenant } from '../seeds/bdPharmaCatalog';
 import { recordAuditLog } from '../services/auditService';
 import { previewFefoAllocation } from '../services/fefoService';
 import { assertQuota } from '../services/subscriptionService';
@@ -73,6 +74,114 @@ router.get(
       manufacturers: manufacturers.sort(),
       dosageForms: dosageForms.sort(),
     });
+  })
+);
+
+router.get(
+  '/companies',
+  requirePermission(PERMISSIONS.MEDICINES_VIEW),
+  asyncHandler(async (req, res) => {
+    const branchId = await resolveBranchId(req, undefined, { required: false });
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+
+    const [suppliers, meds] = await Promise.all([
+      Supplier.find({ tenantId: req.tenantId }).sort({ name: 1 }).lean(),
+      Medicine.find({ tenantId: req.tenantId, isActive: true })
+        .select('_id supplierId reorderLevel')
+        .lean(),
+    ]);
+
+    const batchMatch: Record<string, unknown> = {
+      tenantId: req.tenantId,
+      isWrittenOff: false,
+      quantityRemaining: { $gt: 0 },
+      expiryDate: { $gte: startOfToday },
+    };
+    if (branchId) batchMatch.branchId = branchId;
+
+    const batchAgg = await InventoryBatch.aggregate([
+      { $match: batchMatch },
+      { $group: { _id: '$medicineId', qty: { $sum: '$quantityRemaining' } } },
+    ]);
+    const stockByMed = new Map(batchAgg.map((b) => [b._id.toString(), b.qty as number]));
+
+    const statsBySup = new Map<
+      string,
+      { medicineCount: number; inStockCount: number; lowStockCount: number; outOfStockCount: number; totalStockUnits: number }
+    >();
+
+    for (const med of meds) {
+      if (!med.supplierId) continue;
+      const key = med.supplierId.toString();
+      const entry = statsBySup.get(key) || {
+        medicineCount: 0,
+        inStockCount: 0,
+        lowStockCount: 0,
+        outOfStockCount: 0,
+        totalStockUnits: 0,
+      };
+      const avail = stockByMed.get(med._id.toString()) || 0;
+      entry.medicineCount += 1;
+      entry.totalStockUnits += avail;
+      if (avail <= 0) entry.outOfStockCount += 1;
+      else if (avail <= med.reorderLevel) entry.lowStockCount += 1;
+      else entry.inStockCount += 1;
+      statsBySup.set(key, entry);
+    }
+
+    const enriched = suppliers
+      .map((s) => {
+        const st = statsBySup.get(s._id.toString()) || {
+          medicineCount: 0,
+          inStockCount: 0,
+          lowStockCount: 0,
+          outOfStockCount: 0,
+          totalStockUnits: 0,
+        };
+        return {
+          _id: s._id,
+          name: s.name,
+          contactPerson: s.contactPerson,
+          phone: s.phone,
+          address: s.address,
+          paymentTermsDays: s.paymentTermsDays,
+          ...st,
+        };
+      })
+      .sort((a, b) => b.medicineCount - a.medicineCount || a.name.localeCompare(b.name));
+
+    const bdTotalMeds = BD_PHARMA_CATALOG.reduce((sum, c) => sum + c.medicines.length, 0);
+    sendSuccess(res, enriched, 200, {
+      totalCompanies: enriched.length,
+      totalMedicines: meds.length,
+      bdCatalogCompanies: BD_PHARMA_CATALOG.length,
+      bdCatalogMedicines: bdTotalMeds,
+    });
+  })
+);
+
+router.post(
+  '/sync-bd-catalog',
+  requirePermission(PERMISSIONS.MEDICINES_MANAGE),
+  asyncHandler(async (req, res) => {
+    const result = await syncBdPharmaCatalogForTenant(req.tenantId!);
+
+    await recordAuditLog({
+      req,
+      module: 'MEDICINE',
+      action: 'SYNC_BD_CATALOG',
+      entityType: 'MedicineCatalog',
+      summary: `Synced Bangladesh pharma catalog (+${result.companiesCreated} companies, +${result.medicinesAdded} medicines)`,
+    });
+
+    sendSuccess(
+      res,
+      result,
+      200,
+      undefined,
+      `Bangladesh Pharma Catalog synced (${result.totalCompanies} companies, ${result.totalMedicines} medicines)`
+    );
   })
 );
 

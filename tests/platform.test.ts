@@ -502,6 +502,7 @@ describe('PharmaCookies Multi-Tenant SaaS Platform API', () => {
     expect(expiredGrn.status).toBe(400);
 
     // Real-POS Pack conversion metadata + roundOff + dueDate + last-rates lookup + company ledger
+    const todayStr = new Date().toISOString().slice(0, 10);
     const packGrn = await request(app)
       .post('/api/v1/purchases/invoices')
       .set('Authorization', `Bearer ${greenLifeToken}`)
@@ -509,7 +510,7 @@ describe('PharmaCookies Multi-Tenant SaaS Platform API', () => {
         branchId: greenLifeMainBranch,
         supplierId: square!._id,
         supplierInvoiceRef: 'SQ-CHALLAN-77',
-        receivedDate: '2026-12-01',
+        receivedDate: todayStr,
         dueDate: '2026-12-31',
         purchaseType: 'CREDIT',
         roundOff: -0.4,
@@ -551,5 +552,60 @@ describe('PharmaCookies Multi-Tenant SaaS Platform API', () => {
     expect(Array.isArray(ledger.body.data.invoices)).toBe(true);
     expect(Array.isArray(ledger.body.data.payments)).toBe(true);
     expect(Array.isArray(ledger.body.data.returns)).toBe(true);
+  });
+
+  it('syncs Bangladesh 22-company pharma catalog idempotently, serves company-wise stats, and preserves owner edits', async () => {
+    const sync1 = await request(app)
+      .post('/api/v1/medicines/sync-bd-catalog')
+      .set('Authorization', `Bearer ${greenLifeToken}`);
+    expect(sync1.status).toBe(200);
+    expect(sync1.body.data.totalCompanies).toBeGreaterThanOrEqual(22);
+    expect(sync1.body.data.totalMedicines).toBeGreaterThanOrEqual(170);
+
+    // Calling sync a second time must be idempotent (0 duplicates added)
+    const sync2 = await request(app)
+      .post('/api/v1/medicines/sync-bd-catalog')
+      .set('Authorization', `Bearer ${greenLifeToken}`);
+    expect(sync2.status).toBe(200);
+    expect(sync2.body.data.companiesCreated).toBe(0);
+    expect(sync2.body.data.medicinesAdded).toBe(0);
+
+    // Company-wise endpoint lists companies with medicineCount
+    const compRes = await request(app)
+      .get('/api/v1/medicines/companies')
+      .set('Authorization', `Bearer ${greenLifeToken}`);
+    expect(compRes.status).toBe(200);
+    const companies = compRes.body.data as Array<{ _id: string; name: string; medicineCount: number }>;
+    const navana = companies.find((c) => c.name.toLowerCase().includes('navana'));
+    const aristopharma = companies.find((c) => c.name.toLowerCase().includes('aristopharma'));
+    expect(navana).toBeDefined();
+    expect(navana!.medicineCount).toBeGreaterThanOrEqual(10);
+    expect(aristopharma).toBeDefined();
+    expect(aristopharma!.medicineCount).toBeGreaterThanOrEqual(8);
+
+    // Edit a Navana medicine and verify sync does NOT overwrite owner edits
+    const navMeds = await request(app)
+      .get(`/api/v1/medicines?supplierId=${navana!._id}&limit=50`)
+      .set('Authorization', `Bearer ${greenLifeToken}`);
+    expect(navMeds.status).toBe(200);
+    const targetMed = navMeds.body.data[0];
+
+    const edited = await request(app)
+      .patch(`/api/v1/medicines/${targetMed._id}`)
+      .set('Authorization', `Bearer ${greenLifeToken}`)
+      .send({ sellingPrice: 99.5, rackLocation: 'OWNER-R1' });
+    expect(edited.status).toBe(200);
+    expect(edited.body.data.sellingPrice).toBe(99.5);
+    expect(edited.body.data.rackLocation).toBe('OWNER-R1');
+
+    // Re-sync must preserve owner's custom price & rack
+    await request(app)
+      .post('/api/v1/medicines/sync-bd-catalog')
+      .set('Authorization', `Bearer ${greenLifeToken}`);
+    const afterSync = await request(app)
+      .get(`/api/v1/medicines/${targetMed._id}`)
+      .set('Authorization', `Bearer ${greenLifeToken}`);
+    expect(afterSync.body.data.sellingPrice).toBe(99.5);
+    expect(afterSync.body.data.rackLocation).toBe('OWNER-R1');
   });
 });
