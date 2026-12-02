@@ -2,7 +2,13 @@ import mongoose, { Document, Schema, Types } from 'mongoose';
 import { PlanCode } from './SubscriptionPlan';
 
 export type BillingCycle = 'MONTHLY' | 'YEARLY';
-export type SubscriptionStatus = 'TRIAL' | 'ACTIVE' | 'PAST_DUE' | 'EXPIRED' | 'CANCELLED';
+export type SubscriptionStatus =
+  | 'PENDING_APPROVAL'
+  | 'TRIAL'
+  | 'ACTIVE'
+  | 'PAST_DUE'
+  | 'EXPIRED'
+  | 'CANCELLED';
 export type PaymentGateway = 'BKASH' | 'NAGAD' | 'SSLCOMMERZ' | 'MANUAL';
 export type SubscriptionPaymentStatus = 'PENDING' | 'COMPLETED' | 'FAILED' | 'REFUNDED';
 
@@ -23,6 +29,8 @@ export interface ISubscription extends Document {
   discountAmount: number;
   finalAmount: number;
   promoCode?: string;
+  lastReminderSentAt?: Date;
+  lastReminderDaysBefore?: number;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -39,8 +47,8 @@ const subscriptionSchema = new Schema<ISubscription>(
     billingCycle: { type: String, enum: ['MONTHLY', 'YEARLY'], default: 'MONTHLY' },
     status: {
       type: String,
-      enum: ['TRIAL', 'ACTIVE', 'PAST_DUE', 'EXPIRED', 'CANCELLED'],
-      default: 'TRIAL',
+      enum: ['PENDING_APPROVAL', 'TRIAL', 'ACTIVE', 'PAST_DUE', 'EXPIRED', 'CANCELLED'],
+      default: 'PENDING_APPROVAL',
       index: true,
     },
     startDate: { type: Date, required: true, default: Date.now },
@@ -54,6 +62,8 @@ const subscriptionSchema = new Schema<ISubscription>(
     discountAmount: { type: Number, default: 0, min: 0 },
     finalAmount: { type: Number, required: true, min: 0 },
     promoCode: { type: String, uppercase: true, trim: true },
+    lastReminderSentAt: { type: Date },
+    lastReminderDaysBefore: { type: Number },
   },
   { timestamps: true }
 );

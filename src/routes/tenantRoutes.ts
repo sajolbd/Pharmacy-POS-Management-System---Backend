@@ -12,17 +12,15 @@ import {
 import { validateBody } from '../middleware/validate';
 import { Branch, Role, User } from '../models/Identity';
 import { Announcement, AuditLog } from '../models/Platform';
-import { Subscription, SubscriptionPayment } from '../models/Subscription';
-import { PlanCode, SubscriptionPlan } from '../models/SubscriptionPlan';
+import { PlanCode } from '../models/SubscriptionPlan';
 import { Tenant } from '../models/Tenant';
 import { recordAuditLog } from '../services/auditService';
 import {
   assertQuota,
-  calculateSubscriptionPrice,
   changeTenantSubscription,
-  ensureDefaultPlans,
   getTenantUsage,
 } from '../services/subscriptionService';
+import tenantSubscriptionRoutes from './tenantSubscriptionRoutes';
 import { ApiError } from '../utils/ApiError';
 import {
   asyncHandler,
@@ -34,6 +32,7 @@ import {
 
 const router = Router();
 router.use(requireAuth);
+router.use(tenantSubscriptionRoutes);
 
 // --- Profile, Settings, Onboarding & Billing (allowed even if trial expired so tenant can renew!) ---
 const billingScope = requireTenant({ allowInactiveSubscription: true });
@@ -281,135 +280,6 @@ router.get(
       .sort({ createdAt: -1 })
       .lean();
     sendSuccess(res, list);
-  })
-);
-
-// Subscription & Billing
-router.get(
-  '/subscription',
-  billingScope,
-  asyncHandler(async (req, res) => {
-    await ensureDefaultPlans();
-    const [plans, subscription, payments, usage] = await Promise.all([
-      SubscriptionPlan.find({ isActive: true }).sort({ sortOrder: 1 }).lean(),
-      Subscription.findOne({ tenantId: req.tenantId }).sort({ createdAt: -1 }).lean(),
-      SubscriptionPayment.find({ tenantId: req.tenantId }).sort({ createdAt: -1 }).limit(30).lean(),
-      getTenantUsage(req.tenantId!),
-    ]);
-
-    sendSuccess(res, {
-      currentSubscription: subscription,
-      effectivePlan: req.effectivePlan,
-      usage,
-      plans,
-      payments,
-    });
-  })
-);
-
-const previewPricingSchema = z.object({
-  planCode: z.enum(['FREE', 'BASIC', 'PROFESSIONAL', 'ENTERPRISE']),
-  billingCycle: z.enum(['MONTHLY', 'YEARLY']),
-  promoCode: z.string().optional(),
-});
-
-router.post(
-  '/subscription/preview',
-  billingScope,
-  validateBody(previewPricingSchema),
-  asyncHandler(async (req, res) => {
-    const pricing = await calculateSubscriptionPrice(
-      req.body.planCode,
-      req.body.billingCycle,
-      req.body.promoCode
-    );
-    sendSuccess(res, {
-      planCode: pricing.plan.code,
-      planName: pricing.plan.name,
-      billingCycle: req.body.billingCycle,
-      basePrice: pricing.basePrice,
-      discountAmount: pricing.discountAmount,
-      finalAmount: pricing.finalAmount,
-      appliedPromo: pricing.appliedPromo,
-    });
-  })
-);
-
-const checkoutSubscriptionSchema = z.object({
-  planCode: z.enum(['FREE', 'BASIC', 'PROFESSIONAL', 'ENTERPRISE']),
-  billingCycle: z.enum(['MONTHLY', 'YEARLY']),
-  gateway: z.enum(['BKASH', 'NAGAD', 'SSLCOMMERZ', 'MANUAL']),
-  payerAccount: z.string().max(60).optional(),
-  gatewayTransactionId: z.string().max(120).optional(),
-  promoCode: z.string().max(40).optional(),
-  idempotencyKey: z.string().max(120).optional(),
-});
-
-router.post(
-  '/subscription/checkout',
-  billingScope,
-  requirePermission(PERMISSIONS.SUBSCRIPTION_MANAGE),
-  validateBody(checkoutSubscriptionSchema),
-  asyncHandler(async (req, res) => {
-    const result = await changeTenantSubscription({
-      tenantId: req.tenantId!,
-      planCode: req.body.planCode,
-      billingCycle: req.body.billingCycle,
-      gateway: req.body.gateway,
-      payerAccount: req.body.payerAccount,
-      gatewayTransactionId: req.body.gatewayTransactionId,
-      promoCode: req.body.promoCode,
-      idempotencyKey: req.body.idempotencyKey,
-      startTrial: false,
-      userId: req.auth!.userId,
-    });
-
-    if (!result.deduplicated) {
-      await recordAuditLog({
-        req,
-        module: 'SUBSCRIPTION',
-        action: 'PLAN_CHANGED',
-        entityType: 'Subscription',
-        entityId: result.subscription?._id as Types.ObjectId,
-        summary: `Subscribed to ${req.body.planCode} (${req.body.billingCycle}) via ${req.body.gateway}`,
-      });
-    }
-
-    sendSuccess(
-      res,
-      result,
-      result.deduplicated ? 200 : 201,
-      undefined,
-      result.deduplicated
-        ? 'Payment already processed (idempotent replay)'
-        : 'Subscription activated successfully'
-    );
-  })
-);
-
-router.post(
-  '/subscription/cancel',
-  billingScope,
-  requirePermission(PERMISSIONS.SUBSCRIPTION_MANAGE),
-  asyncHandler(async (req, res) => {
-    const sub = await Subscription.findOne({ tenantId: req.tenantId }).sort({ createdAt: -1 });
-    if (!sub) throw ApiError.notFound('Active subscription not found');
-
-    sub.autoRenew = false;
-    sub.cancelledAt = new Date();
-    sub.cancelReason = typeof req.body?.reason === 'string' ? req.body.reason : 'Cancelled by owner';
-    await sub.save();
-
-    await recordAuditLog({
-      req,
-      module: 'SUBSCRIPTION',
-      action: 'CANCELLED',
-      entityType: 'Subscription',
-      entityId: sub._id as Types.ObjectId,
-      summary: `Disabled auto-renewal on ${sub.planCode} plan`,
-    });
-
-    sendSuccess(res, sub, 200, undefined, 'Auto-renewal cancelled; access remains until period end');
   })
 );
 

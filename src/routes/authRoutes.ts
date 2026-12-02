@@ -5,6 +5,7 @@ import { env } from '../config/env';
 import { requireAuth } from '../middleware/auth';
 import { validateBody } from '../middleware/validate';
 import { User } from '../models/Identity';
+import { PlatformSetting } from '../models/Platform';
 import { SubscriptionPlan } from '../models/SubscriptionPlan';
 import {
   buildSessionPayload,
@@ -29,6 +30,15 @@ const registerSchema = z.object({
   planCode: z.enum(['FREE', 'BASIC', 'PROFESSIONAL', 'ENTERPRISE']).optional(),
   billingCycle: z.enum(['MONTHLY', 'YEARLY']).optional(),
   customSubdomain: z.string().max(40).optional(),
+  payment: z
+    .object({
+      gateway: z.enum(['BKASH', 'NAGAD', 'SSLCOMMERZ', 'MANUAL']).optional(),
+      payerAccount: z.string().max(60).optional(),
+      transactionId: z.string().max(120).optional(),
+      promoCode: z.string().max(30).optional(),
+      notes: z.string().max(300).optional(),
+    })
+    .optional(),
 });
 
 const loginSchema = z.object({
@@ -61,6 +71,22 @@ router.get(
     await ensureDefaultPlans();
     const plans = await SubscriptionPlan.find({ isActive: true }).sort({ sortOrder: 1 }).lean();
     sendSuccess(res, plans);
+  })
+);
+
+router.get(
+  '/payment-config',
+  asyncHandler(async (_req, res) => {
+    const settings = await PlatformSetting.findOne({ key: 'default' }).lean();
+    sendSuccess(res, {
+      requireAdminApproval: settings?.subscriptionConfig?.requireAdminApproval ?? true,
+      bkashNumber: settings?.paymentGateways?.bkash?.merchantNumber || '01700-112233',
+      nagadNumber: settings?.paymentGateways?.nagad?.merchantNumber || '01800-445566',
+      sslcommerzEnabled: settings?.paymentGateways?.sslcommerz?.enabled ?? true,
+      supportPhone: settings?.branding?.supportPhone || '+880 1700-000000',
+      supportEmail: settings?.branding?.supportEmail || 'support@pharmacookies.com',
+      currency: settings?.subscriptionConfig?.defaultCurrency || 'BDT',
+    });
   })
 );
 

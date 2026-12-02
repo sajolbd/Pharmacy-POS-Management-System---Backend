@@ -24,10 +24,17 @@ const envSchema = z.object({
   CORS_ORIGIN: z
     .string()
     .default('https://pharmacookies.vercel.app,http://localhost:3000'),
+  FRONTEND_URL: z.string().default('https://pharmacookies.vercel.app'),
   COOKIE_SECURE: z
     .string()
     .optional()
     .transform((v) => v === 'true'),
+  SMTP_HOST: z.string().optional().default(''),
+  SMTP_PORT: z.coerce.number().int().positive().default(587),
+  SMTP_USER: z.string().optional().default(''),
+  SMTP_PASS: z.string().optional().default(''),
+  SMTP_FROM: z.string().optional().default('PharmaCookies Cloud <no-reply@pharmacookies.com>'),
+  CRON_SECRET: z.string().optional().default(''),
 });
 
 const parsed = envSchema.safeParse(process.env);

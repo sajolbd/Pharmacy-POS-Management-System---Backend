@@ -107,7 +107,7 @@ const platformSettingSchema = new Schema<IPlatformSetting>(
       defaultTrialDays: { type: Number, default: 14 },
       gracePeriodDays: { type: Number, default: 5 },
       autoSuspendOnExpiry: { type: Boolean, default: true },
-      requireAdminApproval: { type: Boolean, default: false },
+      requireAdminApproval: { type: Boolean, default: true },
       defaultCurrency: { type: String, default: 'BDT' },
     },
     paymentGateways: {
@@ -207,3 +207,63 @@ auditLogSchema.index({ tenantId: 1, module: 1, createdAt: -1 });
 auditLogSchema.index({ createdAt: -1 });
 
 export const AuditLog = mongoose.model<IAuditLog>('AuditLog', auditLogSchema);
+
+export interface IEmailLog extends Document {
+  tenantId?: Types.ObjectId | null;
+  pharmacyName?: string;
+  to: string;
+  subject: string;
+  type:
+    | 'REGISTRATION_RECEIVED'
+    | 'ADMIN_NEW_REGISTRATION'
+    | 'PAYMENT_APPROVED'
+    | 'PAYMENT_REJECTED'
+    | 'RENEWAL_REMINDER_7D'
+    | 'SUBSCRIPTION_PAST_DUE';
+  amount?: number;
+  currency: string;
+  daysBeforeDue?: number;
+  status: 'SENT' | 'LOGGED_NO_SMTP' | 'FAILED';
+  errorMessage?: string;
+  metadata?: Record<string, unknown>;
+  sentAt: Date;
+}
+
+const emailLogSchema = new Schema<IEmailLog>(
+  {
+    tenantId: { type: Schema.Types.ObjectId, ref: 'Tenant', default: null, index: true },
+    pharmacyName: { type: String, default: '' },
+    to: { type: String, required: true, lowercase: true, trim: true },
+    subject: { type: String, required: true },
+    type: {
+      type: String,
+      required: true,
+      enum: [
+        'REGISTRATION_RECEIVED',
+        'ADMIN_NEW_REGISTRATION',
+        'PAYMENT_APPROVED',
+        'PAYMENT_REJECTED',
+        'RENEWAL_REMINDER_7D',
+        'SUBSCRIPTION_PAST_DUE',
+      ],
+      index: true,
+    },
+    amount: { type: Number },
+    currency: { type: String, default: 'BDT' },
+    daysBeforeDue: { type: Number },
+    status: {
+      type: String,
+      enum: ['SENT', 'LOGGED_NO_SMTP', 'FAILED'],
+      required: true,
+      index: true,
+    },
+    errorMessage: { type: String },
+    metadata: { type: Schema.Types.Mixed, default: {} },
+    sentAt: { type: Date, default: Date.now },
+  },
+  { timestamps: false }
+);
+
+emailLogSchema.index({ sentAt: -1 });
+
+export const EmailLog = mongoose.model<IEmailLog>('EmailLog', emailLogSchema);

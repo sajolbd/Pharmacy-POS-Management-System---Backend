@@ -11,11 +11,13 @@ import { PromoCode, Subscription, SubscriptionPayment } from '../models/Subscrip
 import { PlanCode, SubscriptionPlan } from '../models/SubscriptionPlan';
 import { Tenant } from '../models/Tenant';
 import { recordAuditLog } from '../services/auditService';
+import { getUpcomingRenewalQueue } from '../services/billingReminderService';
 import {
   changeTenantSubscription,
   ensureDefaultPlans,
   getTenantUsage,
 } from '../services/subscriptionService';
+import superAdminBillingRoutes from './superAdminBillingRoutes';
 import { ApiError } from '../utils/ApiError';
 import {
   asyncHandler,
@@ -28,6 +30,7 @@ import {
 
 const router = Router();
 router.use(requireAuth, requireSuperAdmin);
+router.use(superAdminBillingRoutes);
 
 // 1. Platform Overview & SaaS Analytics (MRR, ARR, Churn, Subscriptions, Revenue)
 router.get(
@@ -56,6 +59,9 @@ router.get(
       planDistribution,
       recentTenants,
       recentPayments,
+      pendingApprovalTenants,
+      pendingPaymentsCount,
+      upcomingRenewals,
     ] = await Promise.all([
       Tenant.countDocuments(),
       Tenant.countDocuments({ status: 'ACTIVE' }),
@@ -107,7 +113,35 @@ router.get(
         .sort({ createdAt: -1 })
         .limit(8)
         .lean(),
+      Tenant.find({ status: 'PENDING_APPROVAL' }).sort({ createdAt: -1 }).limit(20).lean(),
+      SubscriptionPayment.countDocuments({ status: 'PENDING' }),
+      getUpcomingRenewalQueue(7),
     ]);
+
+    const pendingIds = pendingApprovalTenants.map((t) => t._id);
+    const [pendingPaymentsList, pendingSubsList] = pendingIds.length
+      ? await Promise.all([
+          SubscriptionPayment.find({ tenantId: { $in: pendingIds } }).sort({ createdAt: -1 }).lean(),
+          Subscription.find({ tenantId: { $in: pendingIds } }).sort({ createdAt: -1 }).lean(),
+        ])
+      : [[], []];
+
+    const pendingPayByTenant = new Map<string, (typeof pendingPaymentsList)[number]>();
+    for (const p of pendingPaymentsList) {
+      const k = p.tenantId.toString();
+      if (!pendingPayByTenant.has(k)) pendingPayByTenant.set(k, p);
+    }
+    const pendingSubByTenant = new Map<string, (typeof pendingSubsList)[number]>();
+    for (const s of pendingSubsList) {
+      const k = s.tenantId.toString();
+      if (!pendingSubByTenant.has(k)) pendingSubByTenant.set(k, s);
+    }
+
+    const pendingApprovals = pendingApprovalTenants.map((t) => ({
+      ...t,
+      latestPayment: pendingPayByTenant.get(t._id.toString()) || null,
+      latestSubscription: pendingSubByTenant.get(t._id.toString()) || null,
+    }));
 
     const mrr = roundMoney(
       activeSubs.reduce((sum, sub) => {
@@ -153,12 +187,16 @@ router.get(
         mrr,
         arr,
         churnRate,
+        pendingPaymentsCount,
+        upcomingRenewalsCount: upcomingRenewals.length,
       },
       revenueTrend,
       planDistribution: planDistribution.map((p) => ({
         plan: p._id || 'FREE',
         count: p.count,
       })),
+      pendingApprovals,
+      upcomingRenewals,
       recentTenants,
       recentPayments,
     });
@@ -189,7 +227,7 @@ router.get(
     ]);
 
     const tenantIds = tenants.map((t) => t._id);
-    const [branchCounts, userCounts, saleCounts] = await Promise.all([
+    const [branchCounts, userCounts, saleCounts, latestSubs, latestPays] = await Promise.all([
       Branch.aggregate([
         { $match: { tenantId: { $in: tenantIds } } },
         { $group: { _id: '$tenantId', count: { $sum: 1 } } },
@@ -202,16 +240,30 @@ router.get(
         { $match: { tenantId: { $in: tenantIds } } },
         { $group: { _id: '$tenantId', count: { $sum: 1 }, revenue: { $sum: '$grandTotal' } } },
       ]),
+      Subscription.find({ tenantId: { $in: tenantIds } }).sort({ createdAt: -1 }).lean(),
+      SubscriptionPayment.find({ tenantId: { $in: tenantIds } }).sort({ createdAt: -1 }).lean(),
     ]);
 
     const branchMap = new Map(branchCounts.map((b) => [b._id.toString(), b.count]));
     const userMap = new Map(userCounts.map((u) => [u._id.toString(), u.count]));
     const saleMap = new Map(saleCounts.map((s) => [s._id.toString(), s]));
+    const subMap = new Map<string, (typeof latestSubs)[number]>();
+    for (const s of latestSubs) {
+      const k = s.tenantId.toString();
+      if (!subMap.has(k)) subMap.set(k, s);
+    }
+    const payMap = new Map<string, (typeof latestPays)[number]>();
+    for (const p of latestPays) {
+      const k = p.tenantId.toString();
+      if (!payMap.has(k)) payMap.set(k, p);
+    }
 
     const enriched = tenants.map((t) => {
       const key = t._id.toString();
       return {
         ...t,
+        latestSubscription: subMap.get(key) || null,
+        latestPayment: payMap.get(key) || null,
         metrics: {
           branches: branchMap.get(key) || 0,
           users: userMap.get(key) || 0,
@@ -432,64 +484,6 @@ router.delete(
     const deleted = await PromoCode.findByIdAndDelete(req.params.id);
     if (!deleted) throw ApiError.notFound('Promo code not found');
     sendSuccess(res, { deleted: true });
-  })
-);
-
-// 5. Platform Subscription Payments Management
-router.get(
-  '/payments',
-  asyncHandler(async (req, res) => {
-    const { page, limit, skip, sort } = parsePagination(req.query as Record<string, unknown>);
-    const filter: Record<string, unknown> = {};
-    if (typeof req.query.status === 'string' && req.query.status !== 'ALL') {
-      filter.status = req.query.status;
-    }
-    if (typeof req.query.gateway === 'string' && req.query.gateway !== 'ALL') {
-      filter.gateway = req.query.gateway;
-    }
-
-    const [payments, total] = await Promise.all([
-      SubscriptionPayment.find(filter)
-        .populate('tenantId', 'name tenantCode profile.email')
-        .sort(sort)
-        .skip(skip)
-        .limit(limit)
-        .lean(),
-      SubscriptionPayment.countDocuments(filter),
-    ]);
-
-    sendSuccess(res, payments, 200, buildPaginationMeta(total, page, limit));
-  })
-);
-
-const updatePaymentStatusSchema = z.object({
-  status: z.enum(['PENDING', 'COMPLETED', 'FAILED', 'REFUNDED']),
-  notes: z.string().max(300).optional(),
-});
-
-router.patch(
-  '/payments/:id',
-  validateBody(updatePaymentStatusSchema),
-  asyncHandler(async (req, res) => {
-    const payment = await SubscriptionPayment.findById(req.params.id);
-    if (!payment) throw ApiError.notFound('Payment record not found');
-
-    payment.status = req.body.status;
-    if (req.body.notes) payment.notes = req.body.notes;
-    if (req.body.status === 'COMPLETED' && !payment.paidAt) payment.paidAt = new Date();
-    await payment.save();
-
-    await recordAuditLog({
-      tenantId: payment.tenantId,
-      req,
-      module: 'SUPER_ADMIN',
-      action: 'PAYMENT_STATUS_UPDATE',
-      entityType: 'SubscriptionPayment',
-      entityId: payment._id as Types.ObjectId,
-      summary: `Marked payment ${payment.invoiceNumber} as ${payment.status}`,
-    });
-
-    sendSuccess(res, payment, 200, undefined, 'Payment updated');
   })
 );
 

@@ -12,5 +12,11 @@
       "src": "/(.*)",
       "dest": "src/vercel.ts"
     }
+  ],
+  "crons": [
+    {
+      "path": "/api/v1/cron/billing-reminders",
+      "schedule": "0 3 * * *"
+    }
   ]
 }

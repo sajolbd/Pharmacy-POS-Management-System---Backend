@@ -52,10 +52,15 @@ export async function seedPlatformData(options: { reset?: boolean } = {}) {
 
   await ensureDefaultPlans();
 
-  // Platform settings
+  // Platform settings (keep requireAdminApproval=false in test/demo seed baseline; live default is true)
   await PlatformSetting.findOneAndUpdate(
     { key: 'default' },
-    { $setOnInsert: { key: 'default' } },
+    {
+      $setOnInsert: {
+        key: 'default',
+        'subscriptionConfig.requireAdminApproval': false,
+      },
+    },
     { upsert: true, new: true }
   );
 

@@ -182,10 +182,14 @@ export function requireTenant(options: { allowInactiveSubscription?: boolean } =
       if (
         !options.allowInactiveSubscription &&
         (tenant.status === 'CANCELLED' ||
-          (subscription && (subscription.status === 'EXPIRED' || subscription.status === 'CANCELLED')))
+          tenant.status === 'PAST_DUE' ||
+          (subscription &&
+            (subscription.status === 'EXPIRED' ||
+              subscription.status === 'CANCELLED' ||
+              subscription.status === 'PENDING_APPROVAL')))
       ) {
         throw ApiError.paymentRequired(
-          'Your subscription has expired. Please renew or upgrade your plan to continue operations.',
+          'Your subscription has expired or is awaiting payment verification. Please complete payment to continue operations.',
           { status: subscription?.status || tenant.status }
         );
       }

@@ -7,14 +7,20 @@ import { DEFAULT_ROLE_PERMISSIONS, SYSTEM_ROLE_KEYS } from '../config/permission
 import { ExpenseCategory } from '../models/Finance';
 import { Branch, IUser, RefreshToken, Role, User } from '../models/Identity';
 import { Announcement, PlatformSetting } from '../models/Platform';
-import { Subscription } from '../models/Subscription';
+import { PaymentGateway, Subscription, SubscriptionPayment } from '../models/Subscription';
 import { PlanCode, SubscriptionPlan } from '../models/SubscriptionPlan';
 import { Tenant } from '../models/Tenant';
+import { syncBdPharmaCatalogForTenant } from '../seeds/bdPharmaCatalog';
 import { ApiError } from '../utils/ApiError';
 import { recordAuditLog } from './auditService';
+import {
+  sendAdminNewRegistrationAlert,
+  sendRegistrationReceivedEmail,
+} from './emailService';
 import { nextSequenceNumber } from './sequenceService';
 import {
   changeTenantSubscription,
+  createPendingRegistrationSubscription,
   ensureDefaultPlans,
   getTenantUsage,
   resolveEffectivePlan,
@@ -145,6 +151,13 @@ export async function registerPharmacyOwner(input: {
   planCode?: PlanCode;
   billingCycle?: 'MONTHLY' | 'YEARLY';
   customSubdomain?: string;
+  payment?: {
+    gateway?: PaymentGateway;
+    payerAccount?: string;
+    transactionId?: string;
+    promoCode?: string;
+    notes?: string;
+  };
   meta?: { userAgent?: string; ipAddress?: string };
 }) {
   await ensureDefaultPlans();
@@ -175,20 +188,22 @@ export async function registerPharmacyOwner(input: {
   }
 
   const platformSettings = await PlatformSetting.findOne({ key: 'default' }).lean();
-  const requireApproval = platformSettings?.subscriptionConfig?.requireAdminApproval ?? false;
+  const requireApproval =
+    platformSettings?.subscriptionConfig?.requireAdminApproval ?? true;
 
   const tenantCode = await nextSequenceNumber('PLATFORM', 'PHM', 4);
   const selectedPlanCode: PlanCode = input.planCode || 'PROFESSIONAL';
   const plan =
     (await SubscriptionPlan.findOne({ code: selectedPlanCode, isActive: true }).lean()) ||
     (await SubscriptionPlan.findOne({ code: 'FREE' }).lean());
+  const needsApproval = Boolean(requireApproval || input.payment);
 
   const tenant = await Tenant.create({
     tenantCode,
     name: input.pharmacyName.trim(),
     slug,
     ...(customSubdomain ? { customSubdomain } : {}),
-    status: requireApproval ? 'PENDING_APPROVAL' : selectedPlanCode === 'FREE' ? 'ACTIVE' : 'TRIAL',
+    status: needsApproval ? 'PENDING_APPROVAL' : selectedPlanCode === 'FREE' ? 'ACTIVE' : 'TRIAL',
     onboardingCompleted: false,
     onboardingStep: 1,
     activePlanCode: (plan?.code || 'FREE') as PlanCode,
@@ -236,18 +251,61 @@ export async function registerPharmacyOwner(input: {
 
   await provisionDefaultExpenseCategories(tenant._id as Types.ObjectId);
 
-  // Start trial (or Free active plan) immediately
-  await changeTenantSubscription({
-    tenantId: tenant._id as Types.ObjectId,
-    planCode: (plan?.code || 'FREE') as PlanCode,
-    billingCycle: input.billingCycle || 'MONTHLY',
-    gateway: 'MANUAL',
-    startTrial: selectedPlanCode !== 'FREE',
-    userId: owner._id as Types.ObjectId,
-  });
+  if (needsApproval) {
+    const regSub = await createPendingRegistrationSubscription({
+      tenantId: tenant._id as Types.ObjectId,
+      planCode: (plan?.code || 'FREE') as PlanCode,
+      billingCycle: input.billingCycle || 'MONTHLY',
+      gateway: input.payment?.gateway || (selectedPlanCode === 'FREE' ? 'MANUAL' : 'BKASH'),
+      payerAccount: input.payment?.payerAccount,
+      gatewayTransactionId: input.payment?.transactionId,
+      promoCode: input.payment?.promoCode,
+      notes: input.payment?.notes,
+      userId: owner._id as Types.ObjectId,
+    });
 
-  if (requireApproval) {
-    await Tenant.findByIdAndUpdate(tenant._id, { status: 'PENDING_APPROVAL' });
+    // Notify both the new Pharmacy Owner and Super Admin (never fail registration on email error)
+    await Promise.allSettled([
+      sendRegistrationReceivedEmail({
+        tenantId: tenant._id as Types.ObjectId,
+        pharmacyName: tenant.name,
+        ownerName: owner.name,
+        ownerEmail: owner.email,
+        planName: regSub.plan.name,
+        billingCycle: input.billingCycle || 'MONTHLY',
+        amount: regSub.payment.amount,
+        invoiceNumber: regSub.payment.invoiceNumber,
+        gateway: regSub.payment.gateway,
+        transactionId: regSub.payment.gatewayTransactionId,
+      }),
+      sendAdminNewRegistrationAlert({
+        tenantId: tenant._id as Types.ObjectId,
+        pharmacyName: tenant.name,
+        ownerName: owner.name,
+        ownerEmail: owner.email,
+        phone: owner.phone || '',
+        planName: regSub.plan.name,
+        billingCycle: input.billingCycle || 'MONTHLY',
+        amount: regSub.payment.amount,
+        gateway: regSub.payment.gateway,
+        payerAccount: regSub.payment.payerAccount,
+        transactionId: regSub.payment.gatewayTransactionId,
+        invoiceNumber: regSub.payment.invoiceNumber,
+      }),
+    ]);
+
+    // Preload Bangladesh 22-company pharma catalog so it's ready immediately once approved
+    await syncBdPharmaCatalogForTenant(tenant._id as Types.ObjectId).catch(() => {});
+  } else {
+    // Legacy auto-activate mode (when requireAdminApproval is turned OFF by Super Admin)
+    await changeTenantSubscription({
+      tenantId: tenant._id as Types.ObjectId,
+      planCode: (plan?.code || 'FREE') as PlanCode,
+      billingCycle: input.billingCycle || 'MONTHLY',
+      gateway: 'MANUAL',
+      startTrial: selectedPlanCode !== 'FREE',
+      userId: owner._id as Types.ObjectId,
+    });
   }
 
   await recordAuditLog({
@@ -263,7 +321,7 @@ export async function registerPharmacyOwner(input: {
     action: 'REGISTER',
     entityType: 'Tenant',
     entityId: tenant._id as Types.ObjectId,
-    summary: `New pharmacy "${tenant.name}" (${tenant.tenantCode}) registered on ${selectedPlanCode} plan`,
+    summary: `New pharmacy "${tenant.name}" (${tenant.tenantCode}) registered on ${selectedPlanCode} plan (${needsApproval ? 'Pending Payment & Approval' : 'Active'})`,
   });
 
   const tokens = await issueTokenPair(owner, input.meta);
@@ -390,16 +448,39 @@ export async function buildSessionPayload(userId: Types.ObjectId) {
   }
 
   const tenantId = new Types.ObjectId(user.tenantId!);
-  const [tenant, role, allBranches, subscription, effectivePlan, usage, platformSettings] =
+  const [tenant, role, allBranches, subscription, latestPayment, effectivePlan, usage, platformSettings] =
     await Promise.all([
       Tenant.findById(tenantId).lean(),
       user.roleId ? Role.findOne({ _id: user.roleId, tenantId }).lean() : Promise.resolve(null),
       Branch.find({ tenantId, isActive: true }).sort({ isMain: -1, createdAt: 1 }).lean(),
       Subscription.findOne({ tenantId }).sort({ createdAt: -1 }).lean(),
+      SubscriptionPayment.findOne({ tenantId }).sort({ createdAt: -1 }).lean(),
       resolveEffectivePlan(tenantId),
       getTenantUsage(tenantId),
       PlatformSetting.findOne({ key: 'default' }).lean(),
     ]);
+
+  const daysUntilExpiry = subscription?.currentPeriodEnd
+    ? Math.ceil((new Date(subscription.currentPeriodEnd).getTime() - Date.now()) / 86400000)
+    : null;
+  const renewalInfo =
+    subscription && subscription.planCode !== 'FREE'
+      ? {
+          daysUntilExpiry,
+          dueDate: subscription.currentPeriodEnd,
+          renewalAmount: subscription.finalAmount || subscription.priceAmount || 0,
+          billingCycle: subscription.billingCycle,
+          needsRenewalSoon:
+            (subscription.status === 'ACTIVE' || subscription.status === 'TRIAL') &&
+            daysUntilExpiry !== null &&
+            daysUntilExpiry > 0 &&
+            daysUntilExpiry <= 7,
+          isExpired:
+            subscription.status === 'EXPIRED' ||
+            tenant?.status === 'PAST_DUE' ||
+            (daysUntilExpiry !== null && daysUntilExpiry <= 0),
+        }
+      : null;
 
   const permissions =
     (role?.permissions as string[] | undefined) ||
@@ -451,6 +532,14 @@ export async function buildSessionPayload(userId: Types.ObjectId) {
     tenant,
     branches,
     subscription,
+    latestPayment,
+    renewalInfo,
+    paymentInstructions: {
+      bkashNumber: platformSettings?.paymentGateways?.bkash?.merchantNumber || '01700-112233',
+      nagadNumber: platformSettings?.paymentGateways?.nagad?.merchantNumber || '01800-445566',
+      supportPhone: platformSettings?.branding?.supportPhone || '+880 1700-000000',
+      supportEmail: platformSettings?.branding?.supportEmail || 'support@pharmacookies.com',
+    },
     effectivePlan,
     usage,
     announcements,

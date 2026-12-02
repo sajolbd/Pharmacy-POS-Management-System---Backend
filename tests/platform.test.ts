@@ -3,6 +3,7 @@ import mongoose from 'mongoose';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app';
+import { Subscription } from '../src/models/Subscription';
 import { seedPlatformData } from '../src/seeds/seedData';
 
 let mongod: MongoMemoryServer;
@@ -607,5 +608,171 @@ describe('PharmaCookies Multi-Tenant SaaS Platform API', () => {
       .set('Authorization', `Bearer ${greenLifeToken}`);
     expect(afterSync.body.data.sellingPrice).toBe(99.5);
     expect(afterSync.body.data.rackLocation).toBe('OWNER-R1');
+  });
+
+  it('enforces registration payment approval lockout, Super Admin verification/rejection, and 7-day automatic renewal reminder emails', async () => {
+    // 1. Enable requireAdminApproval in platform settings
+    const cfgRes = await request(app)
+      .patch('/api/v1/admin/settings')
+      .set('Authorization', `Bearer ${superAdminToken}`)
+      .send({ 'subscriptionConfig.requireAdminApproval': true });
+    expect(cfgRes.status).toBe(200);
+
+    // Public payment-config returns bKash/Nagad numbers & requireAdminApproval=true
+    const payCfg = await request(app).get('/api/v1/auth/payment-config');
+    expect(payCfg.status).toBe(200);
+    expect(payCfg.body.data.requireAdminApproval).toBe(true);
+    expect(payCfg.body.data.bkashNumber).toBeTruthy();
+
+    // 2. New pharmacy registers on BASIC Monthly with a bKash TrxID
+    const reg = await request(app).post('/api/v1/auth/register').send({
+      pharmacyName: 'Dhaka Care Meds',
+      ownerName: 'Tanvir Hasan',
+      email: 'owner@dhakacare.com',
+      password: 'Password@123',
+      phone: '01755-334455',
+      planCode: 'BASIC',
+      billingCycle: 'MONTHLY',
+      payment: {
+        gateway: 'BKASH',
+        payerAccount: '01755-334455',
+        transactionId: 'BKX-WRONG-001',
+      },
+    });
+    expect(reg.status).toBe(201);
+    expect(reg.body.data.tenant.status).toBe('PENDING_APPROVAL');
+    expect(reg.body.data.latestPayment.status).toBe('PENDING');
+    expect(reg.body.data.latestPayment.amount).toBe(1490);
+    expect(reg.body.data.latestPayment.gatewayTransactionId).toBe('BKX-WRONG-001');
+
+    const dhakaToken = reg.body.data.accessToken;
+    const dhakaTenantId = reg.body.data.tenant._id;
+
+    // 3. Locked pharmacy CANNOT access operational APIs (403 TENANT_PENDING_APPROVAL)
+    const blockedMeds = await request(app)
+      .get('/api/v1/medicines')
+      .set('Authorization', `Bearer ${dhakaToken}`);
+    expect(blockedMeds.status).toBe(403);
+    expect(blockedMeds.body.code).toBe('TENANT_PENDING_APPROVAL');
+
+    // Locked pharmacy CANNOT bypass Super Admin via /subscription/checkout
+    const bypassAttempt = await request(app)
+      .post('/api/v1/tenant/subscription/checkout')
+      .set('Authorization', `Bearer ${dhakaToken}`)
+      .send({
+        planCode: 'BASIC',
+        billingCycle: 'MONTHLY',
+        gateway: 'BKASH',
+      });
+    expect(bypassAttempt.status).toBe(403);
+
+    // 4. Super Admin sees pending pharmacy + payment proof in overview & tenants list
+    const adminOverview = await request(app)
+      .get('/api/v1/admin/overview')
+      .set('Authorization', `Bearer ${superAdminToken}`);
+    expect(adminOverview.status).toBe(200);
+    const pendingRow = adminOverview.body.data.pendingApprovals.find(
+      (t: { _id: string }) => t._id === dhakaTenantId
+    );
+    expect(pendingRow).toBeDefined();
+    expect(pendingRow.latestPayment.gatewayTransactionId).toBe('BKX-WRONG-001');
+    expect(pendingRow.latestPayment.amount).toBe(1490);
+
+    // 5. Super Admin rejects incorrect TrxID -> payment FAILED, tenant stays PENDING_APPROVAL
+    const rejectRes = await request(app)
+      .post(`/api/v1/admin/tenants/${dhakaTenantId}/reject-payment`)
+      .set('Authorization', `Bearer ${superAdminToken}`)
+      .send({ reason: 'TrxID not matched in bKash merchant log' });
+    expect(rejectRes.status).toBe(200);
+    expect(rejectRes.body.data.payment.status).toBe('FAILED');
+
+    // Still locked after rejection
+    const stillBlocked = await request(app)
+      .get('/api/v1/medicines')
+      .set('Authorization', `Bearer ${dhakaToken}`);
+    expect(stillBlocked.status).toBe(403);
+
+    // 6. Pharmacy owner resubmits valid TrxID via /tenant/subscription/submit-payment
+    const resubmit = await request(app)
+      .post('/api/v1/tenant/subscription/submit-payment')
+      .set('Authorization', `Bearer ${dhakaToken}`)
+      .send({
+        planCode: 'BASIC',
+        billingCycle: 'MONTHLY',
+        gateway: 'BKASH',
+        payerAccount: '01755-334455',
+        gatewayTransactionId: 'BKX-VERIFIED-999',
+      });
+    expect(resubmit.status).toBe(201);
+    expect(resubmit.body.data.payment.status).toBe('PENDING');
+    expect(resubmit.body.data.payment.gatewayTransactionId).toBe('BKX-VERIFIED-999');
+
+    // 7. Super Admin verifies payment & approves -> tenant becomes ACTIVE!
+    const approveRes = await request(app)
+      .post(`/api/v1/admin/tenants/${dhakaTenantId}/approve-payment`)
+      .set('Authorization', `Bearer ${superAdminToken}`)
+      .send({ notes: 'Verified in bKash app' });
+    expect(approveRes.status).toBe(200);
+    expect(approveRes.body.data.tenant.status).toBe('ACTIVE');
+    expect(approveRes.body.data.payment.status).toBe('COMPLETED');
+
+    // Operational API now unlocks with preloaded Bangladesh catalog!
+    const unlockedMeds = await request(app)
+      .get('/api/v1/medicines?limit=5')
+      .set('Authorization', `Bearer ${dhakaToken}`);
+    expect(unlockedMeds.status).toBe(200);
+    expect(unlockedMeds.body.data.length).toBeGreaterThan(0);
+
+    // 8. Simulate 5 days left before monthly renewal -> automatic 7-day email reminder triggers with exact amount
+    const fiveDaysFromNow = new Date(Date.now() + 5 * 86400000);
+    await Subscription.updateOne(
+      { tenantId: dhakaTenantId, status: 'ACTIVE' },
+      { $set: { currentPeriodEnd: fiveDaysFromNow, lastReminderSentAt: null } }
+    );
+
+    // Session payload reflects 7-day renewal banner info
+    const meRes = await request(app)
+      .get('/api/v1/auth/me')
+      .set('Authorization', `Bearer ${dhakaToken}`);
+    expect(meRes.status).toBe(200);
+    expect(meRes.body.data.renewalInfo.needsRenewalSoon).toBe(true);
+    expect(meRes.body.data.renewalInfo.renewalAmount).toBe(1490);
+    expect(meRes.body.data.renewalInfo.daysUntilExpiry).toBeLessThanOrEqual(6);
+
+    // Cron / Super Admin reminder runner sends the 7-day email with amount 1490
+    const sweep1 = await request(app)
+      .post('/api/v1/admin/billing/run-reminders')
+      .set('Authorization', `Bearer ${superAdminToken}`)
+      .send({ reminderWindowDays: 7 });
+    expect(sweep1.status).toBe(200);
+    const dhakaEmail = sweep1.body.data.details.find(
+      (d: { tenantId: string }) => d.tenantId === dhakaTenantId
+    );
+    expect(dhakaEmail).toBeDefined();
+    expect(dhakaEmail.amount).toBe(1490);
+    expect(dhakaEmail.action).toBe('RENEWAL_REMINDER');
+
+    // Second sweep immediately after MUST deduplicate (no spam!)
+    const sweep2 = await request(app)
+      .post('/api/v1/admin/billing/run-reminders')
+      .set('Authorization', `Bearer ${superAdminToken}`)
+      .send({ reminderWindowDays: 7 });
+    expect(sweep2.status).toBe(200);
+    const duplicate = sweep2.body.data.details.find(
+      (d: { tenantId: string }) => d.tenantId === dhakaTenantId
+    );
+    expect(duplicate).toBeUndefined();
+
+    // Super Admin reminders endpoint lists upcoming renewal & EmailLog history
+    const remQueue = await request(app)
+      .get('/api/v1/admin/billing/reminders')
+      .set('Authorization', `Bearer ${superAdminToken}`);
+    expect(remQueue.status).toBe(200);
+    expect(
+      remQueue.body.data.emailLogs.some(
+        (log: { to: string; type: string; amount: number }) =>
+          log.to === 'owner@dhakacare.com' && log.type === 'RENEWAL_REMINDER_7D' && log.amount === 1490
+      )
+    ).toBe(true);
   });
 });

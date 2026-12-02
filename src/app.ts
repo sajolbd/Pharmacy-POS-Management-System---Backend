@@ -18,6 +18,7 @@ import reportsRoutes from './routes/reportsRoutes';
 import salesRoutes from './routes/salesRoutes';
 import superAdminRoutes from './routes/superAdminRoutes';
 import tenantRoutes from './routes/tenantRoutes';
+import { runBillingRenewalReminders } from './services/billingReminderService';
 
 export function createApp() {
   const app = express();
@@ -106,6 +107,34 @@ export function createApp() {
   });
 
   app.use('/api/docs', docsRoutes);
+
+  // Automated Cron endpoint (invoked daily by Vercel Cron or external scheduler)
+  app.get('/api/v1/cron/billing-reminders', async (req, res, next) => {
+    try {
+      const isVercelCron = req.headers['x-vercel-cron'] === '1';
+      const authHeader = req.headers.authorization || '';
+      const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const querySecret = typeof req.query.secret === 'string' ? req.query.secret : '';
+
+      if (
+        env.CRON_SECRET &&
+        !isVercelCron &&
+        bearerToken !== env.CRON_SECRET &&
+        querySecret !== env.CRON_SECRET
+      ) {
+        return res.status(401).json({ success: false, error: 'Unauthorized cron invocation' });
+      }
+
+      const result = await runBillingRenewalReminders({ reminderWindowDays: 7 });
+      return res.json({
+        success: true,
+        data: result,
+        timestamp: new Date().toISOString(),
+      });
+    } catch (err) {
+      return next(err);
+    }
+  });
 
   // Versioned API routes
   app.use('/api/v1/auth', authRoutes);
