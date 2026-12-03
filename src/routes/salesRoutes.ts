@@ -351,7 +351,7 @@ router.post(
           doctorName: rx.doctorName,
           hospitalName: rx.hospitalName || '',
           items: (rx.items || []).map((it) => ({
-            medicineName: (it.medicineId as { name?: string; strength?: string } | null)?.name,
+            medicineName: it.medicineName,
             strength: (it.medicineId as { name?: string; strength?: string } | null)?.strength,
             dosageInstruction: it.dosageInstruction,
             durationDays: it.durationDays,
@@ -481,7 +481,7 @@ router.get(
           doctorName: rx.doctorName || '',
           hospitalName: rx.hospitalName || '',
           items: (rx.items || []).map((it) => ({
-            medicineName: it.medicineId?.name,
+            medicineName: it.medicineName,
             strength: it.medicineId?.strength,
             dosageInstruction: it.dosageInstruction,
             durationDays: it.durationDays,
