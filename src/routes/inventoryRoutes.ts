@@ -297,6 +297,18 @@ router.get(
     if (typeof req.query.medicineId === 'string' && Types.ObjectId.isValid(req.query.medicineId)) {
       filter.medicineId = new Types.ObjectId(req.query.medicineId);
     }
+    const categoryTypes: Record<string, string[]> = {
+      ADJUSTMENT: ['ADJUSTMENT_IN', 'ADJUSTMENT_OUT', 'EXPIRED_WRITEOFF'],
+      SALE: ['SALE', 'SALE_RETURN'],
+      PURCHASE: ['PURCHASE', 'PURCHASE_RETURN'],
+      TRANSFER: ['TRANSFER_IN', 'TRANSFER_OUT'],
+    };
+    if (
+      typeof req.query.category === 'string' &&
+      categoryTypes[req.query.category as string] !== undefined
+    ) {
+      filter.type = { $in: categoryTypes[req.query.category as string] };
+    }
     if (typeof req.query.type === 'string' && req.query.type !== 'ALL') {
       filter.type = req.query.type;
     }

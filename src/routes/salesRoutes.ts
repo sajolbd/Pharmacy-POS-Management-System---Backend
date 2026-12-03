@@ -335,7 +335,33 @@ router.post(
       summary: `Completed POS invoice ${sale.invoiceNumber} — Total ৳${sale.grandTotal} (${sale.paymentStatus})`,
     });
 
-    sendSuccess(res, sale, 201, undefined, 'Sale invoice generated');
+    // Attach prescription details so the receipt can print Rx info & dosage instructions
+    let salePayload: Record<string, unknown> = { ...sale.toObject() };
+    if (req.body.prescriptionId && Types.ObjectId.isValid(req.body.prescriptionId)) {
+      const rx = await Prescription.findOne({
+        _id: req.body.prescriptionId,
+        tenantId: req.tenantId,
+      })
+        .populate('items.medicineId', 'name strength')
+        .select('prescriptionNumber doctorName hospitalName items')
+        .lean();
+      if (rx) {
+        salePayload.prescription = {
+          prescriptionNumber: rx.prescriptionNumber,
+          doctorName: rx.doctorName,
+          hospitalName: rx.hospitalName || '',
+          items: (rx.items || []).map((it) => ({
+            medicineName: (it.medicineId as { name?: string; strength?: string } | null)?.name,
+            strength: (it.medicineId as { name?: string; strength?: string } | null)?.strength,
+            dosageInstruction: it.dosageInstruction,
+            durationDays: it.durationDays,
+            quantity: it.quantity,
+          })),
+        };
+      }
+    }
+
+    sendSuccess(res, salePayload, 201, undefined, 'Sale invoice generated');
   })
 );
 
@@ -423,7 +449,11 @@ router.get(
     const sale = await Sale.findOne({ _id: req.params.id, tenantId: req.tenantId })
       .populate('branchId', 'name code address phone drugLicenseNumber')
       .populate('customerId', 'name phone address loyaltyPoints dueBalance')
-      .populate('prescriptionId', 'prescriptionNumber doctorName doctorRegistration')
+      .populate({
+        path: 'prescriptionId',
+        select: 'prescriptionNumber doctorName hospitalName items',
+        populate: { path: 'items.medicineId', select: 'name strength' },
+      })
       .lean();
     if (!sale) throw ApiError.notFound('Sale invoice not found');
 
@@ -431,7 +461,36 @@ router.get(
       .sort({ createdAt: -1 })
       .lean();
 
-    sendSuccess(res, { ...sale, returns });
+    const rx = sale.prescriptionId as
+      | {
+          prescriptionNumber?: string;
+          doctorName?: string;
+          hospitalName?: string;
+          items?: Array<{
+            medicineId?: { name?: string; strength?: string } | null;
+            dosageInstruction?: string;
+            durationDays?: number;
+            quantity: number;
+          }>;
+        }
+      | null
+      | undefined;
+    const prescription = rx?.prescriptionNumber
+      ? {
+          prescriptionNumber: rx.prescriptionNumber,
+          doctorName: rx.doctorName || '',
+          hospitalName: rx.hospitalName || '',
+          items: (rx.items || []).map((it) => ({
+            medicineName: it.medicineId?.name,
+            strength: it.medicineId?.strength,
+            dosageInstruction: it.dosageInstruction,
+            durationDays: it.durationDays,
+            quantity: it.quantity,
+          })),
+        }
+      : undefined;
+
+    sendSuccess(res, { ...sale, prescription, returns });
   })
 );
 
