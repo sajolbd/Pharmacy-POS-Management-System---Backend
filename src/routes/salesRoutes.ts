@@ -468,6 +468,7 @@ router.get(
           hospitalName?: string;
           items?: Array<{
             medicineId?: { name?: string; strength?: string } | null;
+            medicineName?: string;
             dosageInstruction?: string;
             durationDays?: number;
             quantity: number;
