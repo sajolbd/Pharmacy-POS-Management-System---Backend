@@ -216,6 +216,96 @@ router.get(
   })
 );
 
+// Lightweight single-request catalog for the POS terminal. The paginated list route
+// caps at 300/page, forcing the POS to issue up to 5 requests; this endpoint returns
+// every active medicine for the branch (minimal fields) in one round trip.
+router.get(
+  '/catalog',
+  requirePermission(PERMISSIONS.MEDICINES_VIEW),
+  asyncHandler(async (req, res) => {
+    const branchId = await resolveBranchId(req, undefined, { required: false });
+    const limit = Math.min(5000, Math.max(1, Number(req.query.limit) || 3000));
+
+    const medicines = await Medicine.find({ tenantId: req.tenantId, isActive: true })
+      .select(
+        '_id name genericName brand manufacturer category dosageForm strength unit packSize barcode purchasePrice sellingPrice reorderLevel prescriptionRequired'
+      )
+      .sort({ name: 1 })
+      .limit(limit)
+      .lean();
+
+    const medIds = medicines.map((m) => m._id);
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+
+    let batchAgg: Array<{
+      _id: Types.ObjectId;
+      availableStock: number;
+      nearestValidExpiry: Date | null;
+      fefoSellingPrice: number | null;
+    }> = [];
+    if (medIds.length > 0) {
+      const batchMatch: Record<string, unknown> = {
+        tenantId: req.tenantId,
+        medicineId: { $in: medIds },
+        isWrittenOff: false,
+        quantityRemaining: { $gt: 0 },
+      };
+      if (branchId) batchMatch.branchId = branchId;
+
+      batchAgg = await InventoryBatch.aggregate([
+        { $match: batchMatch },
+        { $sort: { expiryDate: 1 } },
+        {
+          $group: {
+            _id: '$medicineId',
+            availableStock: {
+              $sum: {
+                $cond: [{ $gte: ['$expiryDate', startOfToday] }, '$quantityRemaining', 0],
+              },
+            },
+            nearestValidExpiry: {
+              $min: {
+                $cond: [{ $gte: ['$expiryDate', startOfToday] }, '$expiryDate', null],
+              },
+            },
+            fefoSellingPrice: {
+              $first: {
+                $cond: [{ $gte: ['$expiryDate', startOfToday] }, '$sellingPrice', null],
+              },
+            },
+          },
+        },
+      ]);
+    }
+
+    const stockMap = new Map(batchAgg.map((b) => [b._id.toString(), b]));
+    const catalog = medicines.map((m) => {
+      const stats = stockMap.get(m._id.toString());
+      const availableStock = stats?.availableStock || 0;
+      return {
+        ...m,
+        availableStock,
+        nearestExpiry: stats?.nearestValidExpiry || null,
+        activeSellingPrice: stats?.fefoSellingPrice ?? m.sellingPrice,
+        stockStatus:
+          availableStock <= 0
+            ? ('OUT_OF_STOCK' as const)
+            : availableStock <= m.reorderLevel
+              ? ('LOW_STOCK' as const)
+              : ('IN_STOCK' as const),
+      };
+    });
+
+    sendSuccess(res, catalog, 200, {
+      total: catalog.length,
+      page: 1,
+      limit,
+      totalPages: 1,
+    });
+  })
+);
+
 router.get(
   '/',
   requirePermission(PERMISSIONS.MEDICINES_VIEW),

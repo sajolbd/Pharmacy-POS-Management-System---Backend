@@ -1,5 +1,6 @@
 import mongoose, { Document, Schema, Types } from 'mongoose';
 import { PlanCode } from './SubscriptionPlan';
+import { invalidateAuthCache } from '../utils/cacheInvalidation';
 
 export type BillingCycle = 'MONTHLY' | 'YEARLY';
 export type SubscriptionStatus =
@@ -70,6 +71,15 @@ const subscriptionSchema = new Schema<ISubscription>(
 
 subscriptionSchema.index({ tenantId: 1, createdAt: -1 });
 subscriptionSchema.index({ status: 1, currentPeriodEnd: 1 });
+
+// Drop cached auth subscription state the moment any subscription document changes
+// (payment activation, renewal, expiry transitions, admin overrides).
+subscriptionSchema.post(
+  ['save', 'updateOne', 'updateMany', 'findOneAndUpdate', 'deleteOne', 'findOneAndDelete', 'deleteMany'],
+  function dropCachedSubscription() {
+    invalidateAuthCache('subscription');
+  }
+);
 
 export const Subscription = mongoose.model<ISubscription>('Subscription', subscriptionSchema);
 

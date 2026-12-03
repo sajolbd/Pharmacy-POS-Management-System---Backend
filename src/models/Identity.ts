@@ -1,5 +1,6 @@
 import mongoose, { Document, Schema, Types } from 'mongoose';
 import { Permission } from '../config/permissions';
+import { invalidateAuthCache } from '../utils/cacheInvalidation';
 
 export interface IBranch extends Document {
   tenantId: Types.ObjectId;
@@ -35,6 +36,14 @@ const branchSchema = new Schema<IBranch>(
 branchSchema.index({ tenantId: 1, code: 1 }, { unique: true });
 branchSchema.index({ tenantId: 1, isActive: 1 });
 
+
+branchSchema.post(
+  ['save', 'updateOne', 'updateMany', 'findOneAndUpdate', 'deleteOne', 'findOneAndDelete', 'deleteMany'],
+  function dropCachedBranch() {
+    invalidateAuthCache('branch');
+  }
+);
+
 export const Branch = mongoose.model<IBranch>('Branch', branchSchema);
 
 export interface IRole extends Document {
@@ -61,6 +70,14 @@ const roleSchema = new Schema<IRole>(
 );
 
 roleSchema.index({ tenantId: 1, key: 1 }, { unique: true });
+
+
+roleSchema.post(
+  ['save', 'updateOne', 'updateMany', 'findOneAndUpdate', 'deleteOne', 'findOneAndDelete', 'deleteMany'],
+  function dropCachedRole() {
+    invalidateAuthCache('user');
+  }
+);
 
 export const Role = mongoose.model<IRole>('Role', roleSchema);
 
@@ -105,6 +122,14 @@ const userSchema = new Schema<IUser>(
 
 userSchema.index({ tenantId: 1, isActive: 1 });
 userSchema.index({ tenantId: 1, roleKey: 1 });
+
+
+userSchema.post(
+  ['save', 'updateOne', 'updateMany', 'findOneAndUpdate', 'deleteOne', 'findOneAndDelete', 'deleteMany'],
+  function dropCachedUser() {
+    invalidateAuthCache('user');
+  }
+);
 
 export const User = mongoose.model<IUser>('User', userSchema);
 

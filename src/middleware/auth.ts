@@ -13,6 +13,49 @@ import {
   isGraceEligible,
 } from '../services/gracePeriodService';
 import { ApiError } from '../utils/ApiError';
+import { TtlCache } from '../utils/ttlCache';
+import { onAuthCacheInvalidation } from '../utils/cacheInvalidation';
+
+// Short-lived in-process caches for hot-path auth lookups. Every API request used to
+// pay 4-6 sequential MongoDB round trips (user, role, tenant, subscription, plan,
+// branch) before doing any real work; the TTLs below collapse warm requests to zero
+// DB reads. Models publish invalidation events on every write (see utils/cacheInvalidation.ts),
+// so any mutation drops the stale entries immediately — TTLs are only a safety net.
+const fetchAuthUser = (id: string) => User.findById(id).lean();
+type AuthUserLean = NonNullable<Awaited<ReturnType<typeof fetchAuthUser>>>;
+const authUserCache = new TtlCache<AuthUserLean>(20_000);
+const rolePermissionsCache = new TtlCache<Permission[]>(20_000);
+const fetchTenantDoc = (id: Types.ObjectId) => Tenant.findById(id);
+type TenantDoc = NonNullable<Awaited<ReturnType<typeof fetchTenantDoc>>>;
+const tenantCache = new TtlCache<TenantDoc>(15_000);
+const fetchSubscriptionDoc = (tenantId: Types.ObjectId, activeId?: unknown) =>
+  activeId
+    ? Subscription.findOne({ _id: activeId, tenantId })
+    : Subscription.findOne({ tenantId }).sort({ createdAt: -1 });
+type SubscriptionDoc = Awaited<ReturnType<typeof fetchSubscriptionDoc>>;
+const subscriptionCache = new TtlCache<SubscriptionDoc>(15_000);
+const fetchPlanLean = (id: string) => SubscriptionPlan.findById(id).lean();
+type PlanLean = NonNullable<Awaited<ReturnType<typeof fetchPlanLean>>>;
+const planCache = new TtlCache<PlanLean>(60_000);
+const branchValidationCache = new TtlCache<Types.ObjectId>(60_000);
+
+onAuthCacheInvalidation('user', () => {
+  authUserCache.clear();
+  rolePermissionsCache.clear();
+});
+onAuthCacheInvalidation('tenant', () => tenantCache.clear());
+onAuthCacheInvalidation('subscription', () => subscriptionCache.clear());
+onAuthCacheInvalidation('plan', () => planCache.clear());
+onAuthCacheInvalidation('branch', () => branchValidationCache.clear());
+
+export function clearAuthCaches(): void {
+  authUserCache.clear();
+  rolePermissionsCache.clear();
+  tenantCache.clear();
+  subscriptionCache.clear();
+  planCache.clear();
+  branchValidationCache.clear();
+}
 
 export interface AuthContext {
   userId: Types.ObjectId;
@@ -79,7 +122,14 @@ export async function requireAuth(req: Request, _res: Response, next: NextFuncti
       throw ApiError.unauthorized('Invalid or expired access token', 'TOKEN_EXPIRED');
     }
 
-    const user = await User.findById(payload.sub).lean();
+    let user = authUserCache.get(payload.sub);
+    if (!user) {
+      const fetched = await User.findById(payload.sub).lean();
+      if (fetched) {
+        authUserCache.set(payload.sub, fetched);
+        user = fetched;
+      }
+    }
     if (!user || !user.isActive) {
       throw ApiError.unauthorized('Account is inactive or no longer exists');
     }
@@ -88,10 +138,14 @@ export async function requireAuth(req: Request, _res: Response, next: NextFuncti
     if (user.isSuperAdmin) {
       permissions = [];
     } else if (user.roleId) {
-      const role = await Role.findOne({ _id: user.roleId, tenantId: user.tenantId }).lean();
-      if (role) {
-        permissions = role.permissions as Permission[];
+      const roleCacheKey = user.roleId.toString();
+      let rolePermissions = rolePermissionsCache.get(roleCacheKey);
+      if (!rolePermissions) {
+        const role = await Role.findOne({ _id: user.roleId, tenantId: user.tenantId }).lean();
+        rolePermissions = (role?.permissions as Permission[] | undefined) ?? [];
+        rolePermissionsCache.set(roleCacheKey, rolePermissions);
       }
+      permissions = rolePermissions;
     }
 
     if (!user.isSuperAdmin && permissions.length === 0) {
@@ -147,7 +201,15 @@ export function requireTenant(options: { allowInactiveSubscription?: boolean } =
         delete (req.query as Record<string, unknown>).tenantId;
       }
 
-      const tenant = await Tenant.findById(req.auth.tenantId);
+      const tenantCacheKey = req.auth.tenantId.toString();
+      let tenant = tenantCache.get(tenantCacheKey);
+      if (!tenant) {
+        const fetchedTenant = await Tenant.findById(req.auth.tenantId);
+        if (fetchedTenant) {
+          tenantCache.set(tenantCacheKey, fetchedTenant);
+          tenant = fetchedTenant;
+        }
+      }
       if (!tenant) {
         throw ApiError.notFound('Pharmacy tenant not found');
       }
@@ -167,10 +229,13 @@ export function requireTenant(options: { allowInactiveSubscription?: boolean } =
       }
 
       // Automatic subscription expiration check
-      let subscription = tenant.activeSubscriptionId
-        ? await Subscription.findOne({ _id: tenant.activeSubscriptionId, tenantId: tenant._id })
-        : await Subscription.findOne({ tenantId: tenant._id }).sort({ createdAt: -1 });
-
+      let subscription = subscriptionCache.get(tenantCacheKey);
+      if (subscription === undefined) {
+        subscription = tenant.activeSubscriptionId
+          ? await Subscription.findOne({ _id: tenant.activeSubscriptionId, tenantId: tenant._id })
+          : await Subscription.findOne({ tenantId: tenant._id }).sort({ createdAt: -1 });
+        subscriptionCache.set(tenantCacheKey, subscription ?? null);
+      }
       const now = new Date();
       if (subscription && subscription.planCode !== 'FREE' && subscription.currentPeriodEnd < now) {
         if (isGraceEligible(subscription)) {
@@ -208,10 +273,15 @@ export function requireTenant(options: { allowInactiveSubscription?: boolean } =
         );
       }
 
-      const plan =
-        (subscription
-          ? await SubscriptionPlan.findById(subscription.planId).lean()
-          : null) || (await SubscriptionPlan.findOne({ code: tenant.activePlanCode }).lean());
+      const planLookupKey = `plan:${subscription?.planId?.toString() || tenant.activePlanCode}`;
+      let plan = planCache.get(planLookupKey) ?? null;
+      if (!plan) {
+        plan =
+          (subscription
+            ? await SubscriptionPlan.findById(subscription.planId).lean()
+            : null) || (await SubscriptionPlan.findOne({ code: tenant.activePlanCode }).lean());
+        if (plan) planCache.set(planLookupKey, plan);
+      }
 
       const baseLimits: IPlanLimits = plan?.limits ?? {
         maxBranches: 1,
@@ -323,12 +393,16 @@ export async function resolveBranchId(
   const targetIdStr = candidateId || req.auth.defaultBranchId?.toString();
   if (!targetIdStr) {
     if (!options.required) return undefined;
+    const mainCacheKey = `main:${req.tenantId!.toString()}`;
+    const cachedMain = branchValidationCache.get(mainCacheKey);
+    if (cachedMain) return cachedMain;
     const mainBranch = await Branch.findOne({ tenantId: req.tenantId, isActive: true })
       .sort({ isMain: -1, createdAt: 1 })
       .lean();
     if (!mainBranch) {
       throw ApiError.badRequest('No active branch configured for this pharmacy');
     }
+    branchValidationCache.set(mainCacheKey, mainBranch._id as Types.ObjectId);
     return mainBranch._id as Types.ObjectId;
   }
 
@@ -337,9 +411,13 @@ export async function resolveBranchId(
   }
 
   const branchObjectId = new Types.ObjectId(targetIdStr);
-  const branch = await Branch.findOne({ _id: branchObjectId, tenantId: req.tenantId }).lean();
-  if (!branch) {
-    throw ApiError.forbidden('Branch does not belong to your pharmacy tenant');
+  const branchCacheKey = `br:${req.tenantId!.toString()}:${branchObjectId.toString()}`;
+  if (!branchValidationCache.get(branchCacheKey)) {
+    const branch = await Branch.findOne({ _id: branchObjectId, tenantId: req.tenantId }).lean();
+    if (!branch) {
+      throw ApiError.forbidden('Branch does not belong to your pharmacy tenant');
+    }
+    branchValidationCache.set(branchCacheKey, branchObjectId);
   }
 
   const isOwner = req.auth.roleKey === SYSTEM_ROLE_KEYS.PHARMACY_OWNER;

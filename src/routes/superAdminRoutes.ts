@@ -2,7 +2,7 @@ import { Router } from 'express';
 import mongoose, { Types } from 'mongoose';
 import { z } from 'zod';
 import { env } from '../config/env';
-import { requireAuth, requireSuperAdmin } from '../middleware/auth';
+import { clearAuthCaches, requireAuth, requireSuperAdmin } from '../middleware/auth';
 import { validateBody } from '../middleware/validate';
 import { Branch, User } from '../models/Identity';
 import { Medicine } from '../models/Medicine';
@@ -428,6 +428,7 @@ router.patch(
       tenant.suspendedReason = undefined;
     }
     await tenant.save();
+    clearAuthCaches();
 
     await recordAuditLog({
       tenantId: tenant._id as Types.ObjectId,

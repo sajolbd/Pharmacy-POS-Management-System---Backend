@@ -1,5 +1,6 @@
 import mongoose, { Document, Schema, Types } from 'mongoose';
 import { IPlanFeatures, IPlanLimits, PlanCode } from './SubscriptionPlan';
+import { invalidateAuthCache } from '../utils/cacheInvalidation';
 
 export type TenantStatus =
   | 'PENDING_APPROVAL'
@@ -149,5 +150,12 @@ const tenantSchema = new Schema<ITenant>(
 );
 
 tenantSchema.index({ name: 'text', tenantCode: 'text', 'profile.email': 'text' });
+
+tenantSchema.post(
+  ['save', 'updateOne', 'updateMany', 'findOneAndUpdate', 'deleteOne', 'findOneAndDelete', 'deleteMany'],
+  function dropCachedTenant() {
+    invalidateAuthCache('tenant');
+  }
+);
 
 export const Tenant = mongoose.model<ITenant>('Tenant', tenantSchema);

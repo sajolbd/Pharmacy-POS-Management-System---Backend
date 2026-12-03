@@ -1,4 +1,5 @@
 import mongoose, { Document, Schema } from 'mongoose';
+import { invalidateAuthCache } from '../utils/cacheInvalidation';
 
 export type PlanCode = 'FREE' | 'BASIC' | 'PROFESSIONAL' | 'ENTERPRISE';
 
@@ -88,6 +89,13 @@ const subscriptionPlanSchema = new Schema<ISubscriptionPlan>(
 );
 
 subscriptionPlanSchema.index({ sortOrder: 1, isActive: 1 });
+
+subscriptionPlanSchema.post(
+  ['save', 'updateOne', 'updateMany', 'findOneAndUpdate', 'deleteOne', 'findOneAndDelete', 'deleteMany'],
+  function dropCachedPlan() {
+    invalidateAuthCache('plan');
+  }
+);
 
 export const SubscriptionPlan = mongoose.model<ISubscriptionPlan>(
   'SubscriptionPlan',

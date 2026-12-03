@@ -5,6 +5,7 @@ import rateLimit from 'express-rate-limit';
 import helmet from 'helmet';
 import mongoose from 'mongoose';
 import morgan from 'morgan';
+import zlib from 'node:zlib';
 import { env } from './config/env';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler';
 import authRoutes from './routes/authRoutes';
@@ -51,6 +52,45 @@ export function createApp() {
   app.use(express.json({ limit: '5mb' }));
   app.use(express.urlencoded({ extended: true, limit: '5mb' }));
   app.use(cookieParser());
+
+  // Dependency-free gzip for JSON responses. Vercel compresses at the edge, but
+  // self-hosted/local deployments otherwise ship multi-hundred-KB report payloads raw.
+  app.use((req, res, next) => {
+    const acceptEncoding = String(req.headers['accept-encoding'] || '');
+    if (!/\bgzip\b/i.test(acceptEncoding)) return next();
+
+    const originalSend = res.send.bind(res);
+    res.send = function sendWithGzip(body: unknown) {
+      const headerContentType = String(res.getHeader('Content-Type') || '');
+      const alreadyEncoded = Boolean(res.getHeader('Content-Encoding'));
+      const isCompressible =
+        !alreadyEncoded &&
+        (headerContentType.includes('application/json') || headerContentType.includes('text/'));
+      const raw =
+        typeof body === 'string'
+          ? Buffer.from(body)
+          : Buffer.isBuffer(body)
+            ? body
+            : body instanceof Uint8Array
+              ? Buffer.from(body)
+              : null;
+
+      if (!isCompressible || !raw || raw.length < 1024 || res.statusCode >= 400) {
+        return originalSend(body);
+      }
+
+      try {
+        const gzipped = zlib.gzipSync(raw);
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Vary', 'Accept-Encoding');
+        res.setHeader('Content-Length', gzipped.length);
+        return originalSend(gzipped);
+      } catch {
+        return originalSend(body);
+      }
+    } as typeof res.send;
+    return next();
+  });
 
   if (env.NODE_ENV !== 'test') {
     app.use(morgan('dev'));

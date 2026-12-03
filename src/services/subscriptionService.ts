@@ -13,6 +13,7 @@ import { IPlanFeatures, IPlanLimits, PlanCode, SubscriptionPlan } from '../model
 import { Tenant } from '../models/Tenant';
 import { ApiError } from '../utils/ApiError';
 import { roundMoney } from '../utils/http';
+import { clearAuthCaches } from '../middleware/auth';
 import { nextSequenceNumber } from './sequenceService';
 import { sendPaymentApprovedEmail, sendPaymentRejectedEmail } from './emailService';
 
@@ -371,6 +372,7 @@ export async function changeTenantSubscription(params: {
     activeSubscriptionId: subscription._id,
     status: isTrial ? 'TRIAL' : 'ACTIVE',
   });
+  clearAuthCaches();
 
   return { subscription, payment, deduplicated: false };
 }
@@ -654,6 +656,7 @@ export async function approvePaymentAndActivateTenant(params: {
   if (sub) tenant.activeSubscriptionId = sub._id as Types.ObjectId;
   tenant.suspendedReason = '';
   await tenant.save();
+  clearAuthCaches();
 
   await sendPaymentApprovedEmail({
     tenantId: tenant._id as Types.ObjectId,
