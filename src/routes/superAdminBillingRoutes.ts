@@ -268,9 +268,11 @@ router.post(
       result,
       200,
       undefined,
-      result.remindersSent > 0
-        ? `Dispatched ${result.remindersSent} renewal reminder email(s)`
-        : 'Checked all subscriptions — no new reminders needed right now'
+      req.body.tenantId && result.remindersSent === 0 && result.alreadySentCount > 0
+        ? 'Reminder email was already sent for this billing period'
+        : result.remindersSent > 0
+          ? `Dispatched ${result.remindersSent} renewal reminder email(s)`
+          : 'Checked all subscriptions — no new reminders needed right now'
     );
   })
 );

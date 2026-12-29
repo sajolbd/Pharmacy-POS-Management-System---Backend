@@ -33,6 +33,7 @@ export async function runBillingRenewalReminders(options: {
   const planMap = new Map(plans.map((p) => [p.code, p]));
 
   let remindersSent = 0;
+  let alreadySentCount = 0;
   let expiredCount = 0;
   let graceStarted = 0;
   const details: Array<{
@@ -88,21 +89,18 @@ export async function runBillingRenewalReminders(options: {
       }
     }
 
-    // 2. Skip if reminder was already sent recently for this same period (unless forced)
-    const hoursSinceLast = sub.lastReminderSentAt
-      ? (now.getTime() - sub.lastReminderSentAt.getTime()) / 3600000
-      : 9999;
+    // 2. Strictly allow ONCE per billing cycle (both auto-sweep & manual Send Email Now)
+    //    Reset automatically when the pharmacy renews (approvePaymentAndActivateTenant clears lastReminderSentAt).
+    if (sub.lastReminderSentAt && !justLocked) {
+      alreadySentCount += 1;
+      continue;
+    }
 
     const shouldSend =
       isForced ||
       justLocked ||
-      // During grace: daily overdue notice; after lock: every 3 days
-      (daysLeft <= 0 && hoursSinceLast >= (sub.status === 'PAST_DUE' ? 20 : 72)) ||
-      (daysLeft > 0 && daysLeft <= windowDays && !sub.lastReminderSentAt) ||
-      (daysLeft > 0 &&
-        daysLeft <= 2 &&
-        (sub.lastReminderDaysBefore === undefined || sub.lastReminderDaysBefore > 2) &&
-        hoursSinceLast >= 36);
+      daysLeft <= 0 ||
+      (daysLeft > 0 && daysLeft <= windowDays);
 
     if (!shouldSend) continue;
 
@@ -118,9 +116,12 @@ export async function runBillingRenewalReminders(options: {
       graceEndsAt: sub.status === 'PAST_DUE' ? graceEndsAt : undefined,
     });
 
-    sub.lastReminderSentAt = now;
-    sub.lastReminderDaysBefore = daysLeft;
-    await sub.save();
+    // Only lock this billing cycle if delivery did not fail (so failed sends can be retried)
+    if (log.status !== 'FAILED') {
+      sub.lastReminderSentAt = now;
+      sub.lastReminderDaysBefore = daysLeft;
+      await sub.save();
+    }
 
     remindersSent += 1;
     details.push({
@@ -142,6 +143,7 @@ export async function runBillingRenewalReminders(options: {
   return {
     checked: subs.length,
     remindersSent,
+    alreadySentCount,
     expiredCount,
     graceStarted,
     gracePeriodDays: graceDays,

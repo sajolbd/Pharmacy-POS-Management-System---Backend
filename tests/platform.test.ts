@@ -772,7 +772,7 @@ describe('PharmaCookies Multi-Tenant SaaS Platform API', () => {
     expect(dhakaEmail.amount).toBe(1490);
     expect(dhakaEmail.action).toBe('RENEWAL_REMINDER');
 
-    // Second sweep immediately after MUST deduplicate (no spam!)
+    // Second sweep AND manual resend for same billing cycle MUST deduplicate (strictly once per cycle!)
     const sweep2 = await request(app)
       .post('/api/v1/admin/billing/run-reminders')
       .set('Authorization', `Bearer ${superAdminToken}`)
@@ -782,6 +782,14 @@ describe('PharmaCookies Multi-Tenant SaaS Platform API', () => {
       (d: { tenantId: string }) => d.tenantId === dhakaTenantId
     );
     expect(duplicate).toBeUndefined();
+
+    const manualResend = await request(app)
+      .post('/api/v1/admin/billing/run-reminders')
+      .set('Authorization', `Bearer ${superAdminToken}`)
+      .send({ tenantId: dhakaTenantId });
+    expect(manualResend.status).toBe(200);
+    expect(manualResend.body.data.remindersSent).toBe(0);
+    expect(manualResend.body.data.alreadySentCount).toBe(1);
 
     // Super Admin reminders endpoint lists upcoming renewal & EmailLog history
     const remQueue = await request(app)

@@ -4,6 +4,7 @@ import { env } from '../config/env';
 import { EmailLog, IEmailLog, PlatformSetting } from '../models/Platform';
 
 export function isSmtpConfigured(): boolean {
+  if (env.NODE_ENV === 'test') return false;
   return Boolean(env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASS);
 }
 
