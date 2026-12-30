@@ -1023,7 +1023,7 @@ describe('PharmaCookies Multi-Tenant SaaS Platform API', () => {
 
     // 3. Update Draft quantity -> totals recompute server-side
     const updatedDraft = await request(app)
-      .put(`/api/v1/sales/drafts/${draftId}`)
+      .patch(`/api/v1/sales/drafts/${draftId}`)
       .set('Authorization', `Bearer ${greenLifeToken}`)
       .set('x-branch-id', greenLifeMainBranch)
       .send({

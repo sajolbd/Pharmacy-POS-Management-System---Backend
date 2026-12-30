@@ -143,7 +143,7 @@ router.post(
   })
 );
 
-router.put(
+router.patch(
   '/:id',
   requirePermission(PERMISSIONS.POS_ACCESS),
   validateBody(draftBodySchema),
