@@ -970,4 +970,92 @@ describe('PharmaCookies Multi-Tenant SaaS Platform API', () => {
     expect(newLogin.status).toBe(200);
     expect(newLogin.body.data.accessToken).toBeTruthy();
   });
+
+  it('holds POS sales as drafts without deducting stock, isolates per tenant, updates, and auto-clears on checkout', async () => {
+    // Pick an in-stock medicine from GreenLife Main Branch
+    const medsRes = await request(app)
+      .get('/api/v1/medicines?limit=300&stockStatus=IN_STOCK')
+      .set('Authorization', `Bearer ${greenLifeToken}`)
+      .set('x-branch-id', greenLifeMainBranch);
+    expect(medsRes.status).toBe(200);
+    const stockedMed = medsRes.body.data.find(
+      (m: { availableStock?: number }) => (m.availableStock || 0) >= 4
+    );
+    expect(stockedMed).toBeDefined();
+    const stockBefore = stockedMed.availableStock;
+
+    // 1. Save Draft (Hold Sale)
+    const createDraft = await request(app)
+      .post('/api/v1/sales/drafts')
+      .set('Authorization', `Bearer ${greenLifeToken}`)
+      .set('x-branch-id', greenLifeMainBranch)
+      .send({
+        branchId: greenLifeMainBranch,
+        label: 'Counter 2 - Karim Uncle',
+        cartDiscountPercent: 10,
+        items: [{ medicineId: stockedMed._id, quantity: 2, unitPrice: 100, discountAmount: 0 }],
+      });
+    expect(createDraft.status).toBe(201);
+    expect(createDraft.body.data.draftNumber).toMatch(/^DRF-/);
+    expect(createDraft.body.data.subtotal).toBe(200);
+    expect(createDraft.body.data.grandTotal).toBe(180);
+    const draftId = createDraft.body.data._id;
+
+    // Stock MUST NOT be deducted when holding a draft
+    const medsAfterDraft = await request(app)
+      .get('/api/v1/medicines?limit=300&stockStatus=IN_STOCK')
+      .set('Authorization', `Bearer ${greenLifeToken}`)
+      .set('x-branch-id', greenLifeMainBranch);
+    const sameMed = medsAfterDraft.body.data.find((m: { _id: string }) => m._id === stockedMed._id);
+    expect(sameMed.availableStock).toBe(stockBefore);
+
+    // 2. Multi-tenant isolation: Lazz Care cannot see or delete GreenLife's draft
+    const crossList = await request(app)
+      .get('/api/v1/sales/drafts')
+      .set('Authorization', `Bearer ${lazzCareToken}`);
+    expect(crossList.status).toBe(200);
+    expect(crossList.body.data.some((d: { _id: string }) => d._id === draftId)).toBe(false);
+
+    const crossDelete = await request(app)
+      .delete(`/api/v1/sales/drafts/${draftId}`)
+      .set('Authorization', `Bearer ${lazzCareToken}`);
+    expect(crossDelete.status).toBe(404);
+
+    // 3. Update Draft quantity -> totals recompute server-side
+    const updatedDraft = await request(app)
+      .put(`/api/v1/sales/drafts/${draftId}`)
+      .set('Authorization', `Bearer ${greenLifeToken}`)
+      .set('x-branch-id', greenLifeMainBranch)
+      .send({
+        branchId: greenLifeMainBranch,
+        label: 'Counter 2 - Updated',
+        cartDiscountPercent: 0,
+        items: [{ medicineId: stockedMed._id, quantity: 3, unitPrice: 100, discountAmount: 0 }],
+      });
+    expect(updatedDraft.status).toBe(200);
+    expect(updatedDraft.body.data.grandTotal).toBe(300);
+
+    // 4. Checkout with draftId -> completes sale & automatically removes draft
+    const checkout = await request(app)
+      .post('/api/v1/sales')
+      .set('Authorization', `Bearer ${greenLifeToken}`)
+      .set('x-branch-id', greenLifeMainBranch)
+      .send({
+        branchId: greenLifeMainBranch,
+        draftId,
+        items: [{ medicineId: stockedMed._id, quantity: 3, unitPrice: 100, discountAmount: 0 }],
+        cartDiscountType: 'PERCENT',
+        cartDiscountValue: 0,
+        vatRate: 0,
+        payments: [{ method: 'CASH', amount: 300, reference: '' }],
+      });
+    expect(checkout.status).toBe(201);
+
+    const listAfterSale = await request(app)
+      .get('/api/v1/sales/drafts')
+      .set('Authorization', `Bearer ${greenLifeToken}`)
+      .set('x-branch-id', greenLifeMainBranch);
+    expect(listAfterSale.status).toBe(200);
+    expect(listAfterSale.body.data.some((d: { _id: string }) => d._id === draftId)).toBe(false);
+  });
 });

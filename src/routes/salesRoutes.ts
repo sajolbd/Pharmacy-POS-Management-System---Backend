@@ -15,6 +15,8 @@ import { CashRegisterSession } from '../models/Finance';
 import { InventoryBatch, StockMovement } from '../models/Inventory';
 import { Medicine } from '../models/Medicine';
 import { Sale, SaleReturn } from '../models/Sale';
+import { SaleDraft } from '../models/SaleDraft';
+import saleDraftRoutes from './saleDraftRoutes';
 import { recordAuditLog } from '../services/auditService';
 import { deductStockFefo } from '../services/fefoService';
 import { nextSequenceNumber } from '../services/sequenceService';
@@ -31,9 +33,11 @@ import {
 
 const router = Router();
 router.use(requireAuth, requireTenant());
+router.use('/drafts', saleDraftRoutes);
 
 const createSaleSchema = z.object({
   branchId: z.string().optional(),
+  draftId: z.string().optional(),
   idempotencyKey: z.string().max(120).optional(),
   customerId: z.string().optional(),
   customerName: z.string().max(120).optional(),
@@ -359,6 +363,11 @@ router.post(
           })),
         };
       }
+    }
+
+    // Auto-clear held draft if this sale was resumed from a draft
+    if (req.body.draftId && Types.ObjectId.isValid(req.body.draftId)) {
+      await SaleDraft.deleteOne({ _id: req.body.draftId, tenantId: req.tenantId }).catch(() => {});
     }
 
     sendSuccess(res, salePayload, 201, undefined, 'Sale invoice generated');
